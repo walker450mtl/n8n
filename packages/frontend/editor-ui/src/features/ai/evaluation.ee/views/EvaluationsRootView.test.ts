@@ -18,6 +18,10 @@ import { EVALUATION_NODE_TYPE, EVALUATION_TRIGGER_NODE_TYPE, NodeHelpers } from 
 import { mockNodeTypeDescription } from '@/__tests__/mocks';
 import type { SourceControlPreferences } from '@/features/integrations/sourceControl.ee/sourceControl.types';
 
+const { showError } = vi.hoisted(() => ({
+	showError: vi.fn(),
+}));
+
 vi.mock('vue-router', () => ({
 	useRoute: () => ({
 		query: {},
@@ -38,7 +42,7 @@ vi.mock('@/app/composables/useTelemetry', () => {
 
 vi.mock('@/app/composables/useToast', () => ({
 	useToast: () => ({
-		showError: vi.fn(),
+		showError,
 		showMessage: vi.fn(),
 	}),
 }));
@@ -47,6 +51,11 @@ const getNodeType = vi.fn();
 vi.mock('@/app/stores/nodeTypes.store', () => ({
 	useNodeTypesStore: vi.fn(() => ({
 		getNodeType,
+		getAllNodeTypes: vi.fn().mockReturnValue({
+			nodeTypes: {},
+			init: async () => {},
+			getByNameAndVersion: () => undefined,
+		}),
 	})),
 }));
 
@@ -87,6 +96,8 @@ describe('EvaluationsRootView', () => {
 		createTestingPinia();
 		vi.clearAllMocks();
 
+		mockedStore(useWorkflowsStore).isWorkflowSaved = { [mockWorkflow.id]: true };
+
 		vi.spyOn(NodeHelpers, 'getNodeParameters').mockReturnValue({
 			assignments: {
 				assignments: [
@@ -118,6 +129,24 @@ describe('EvaluationsRootView', () => {
 		// Verify that evaluation-specific data is loaded
 		expect(usageStore.getLicenseInfo).toHaveBeenCalled();
 		expect(evaluationStore.fetchTestRuns).toHaveBeenCalledWith(mockWorkflow.id);
+	});
+
+	it('should not fetch test runs for an unsaved workflow', async () => {
+		const workflowsStore = mockedStore(useWorkflowsStore);
+		const usageStore = mockedStore(useUsageStore);
+		const evaluationStore = mockedStore(useEvaluationStore);
+
+		workflowsStore.isWorkflowSaved = {};
+		usageStore.getLicenseInfo.mockResolvedValue(undefined);
+		evaluationStore.fetchTestRuns.mockRejectedValue(new Error('Workflow not found'));
+
+		renderComponent({ props: { workflowId: mockWorkflow.id } });
+
+		await flushPromises();
+
+		expect(usageStore.getLicenseInfo).toHaveBeenCalled();
+		expect(evaluationStore.fetchTestRuns).not.toHaveBeenCalled();
+		expect(showError).not.toHaveBeenCalled();
 	});
 
 	it('should load test data', async () => {
@@ -254,6 +283,9 @@ describe('EvaluationsRootView', () => {
 
 			workflowsStore.workflow = workflowWithTrigger;
 			evaluationStore.testRunsById = {};
+			// Override the computed property directly since createTestingPinia stubs actions
+			// and the document store's setNodes is a no-op
+			evaluationStore.evaluationTriggerExists = true;
 			usageStore.workflowsWithEvaluationsLimit = 10;
 			usageStore.workflowsWithEvaluationsCount = 0;
 
@@ -306,6 +338,8 @@ describe('EvaluationsRootView', () => {
 
 			workflowsStore.workflow = workflowWithOutputNode;
 			evaluationStore.testRunsById = {};
+			// Override the computed property directly since createTestingPinia stubs actions
+			evaluationStore.evaluationSetOutputsNodeExist = true;
 			usageStore.workflowsWithEvaluationsLimit = 10;
 			usageStore.workflowsWithEvaluationsCount = 0;
 
@@ -358,6 +392,8 @@ describe('EvaluationsRootView', () => {
 
 			workflowsStore.workflow = workflowWithMetricsNode;
 			evaluationStore.testRunsById = {};
+			// Override the computed property directly since createTestingPinia stubs actions
+			evaluationStore.evaluationSetMetricsNodeExist = true;
 			usageStore.workflowsWithEvaluationsLimit = 10;
 			usageStore.workflowsWithEvaluationsCount = 0;
 
