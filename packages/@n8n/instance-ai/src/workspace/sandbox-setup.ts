@@ -21,11 +21,11 @@
  *       *.ts                          # reusable node/workflow modules
  */
 
-import { getExampleFiles, type ExampleFile } from '@n8n/workflow-sdk/examples-loader';
 import { createRequire } from 'node:module';
 
 import type { Logger } from '../logger';
 import type { InstanceAiContext, SearchableNodeDescription } from '../types';
+import type { BuilderTemplatesBundle } from './builder-templates-service';
 import { isLinkWorkspaceSdkEnabled } from './pack-workspace-sdk';
 import {
 	runInSandbox,
@@ -297,43 +297,80 @@ export async function getWorkspaceRoot(workspace: SandboxWorkspace): Promise<str
 }
 
 /**
- * Write the curated workflow examples bundle into `${root}/examples/`.
+ * Write the curated workflow examples archive into `${root}/examples/`.
  *
- * Used by `setupSandboxWorkspace` (local provider) and by the Daytona /
- * n8n-sandbox factory paths, which skip the full setup but still need the
- * curated reference material the builder agent greps against.
+ * Used by the Daytona / n8n-sandbox factory paths. The local provider
+ * deliberately skips this — dev iteration on the SDK doesn't need the
+ * curated reference set, and the agent there operates fine without it
+ * (same fallback as a cold start with the CDN unreachable).
  *
- * No-op when the loader returns an empty bundle (e.g. running against a
- * workspace where the manifest hasn't been fetched).
+ * The CDN payload is a flat `.tar.gz` of `<slug>.ts` + `index.txt`. We
+ * write the bytes into the sandbox and run `tar -xzf` in-sandbox to
+ * expand them into `examples/` — far cheaper than 100+ individual
+ * `writeFile` round-trips for remote providers. The archive file is
+ * removed after extraction so it doesn't leak into the agent's view.
+ *
+ * No-op when the bundle is empty (e.g. `templatesService` was not
+ * configured, or the CDN fetch failed and there was no disk cache).
  */
 export async function writeCuratedExamples(
 	workspace: SandboxWorkspace,
+	bundle: BuilderTemplatesBundle | null,
 	logger?: Logger,
 ): Promise<void> {
+	if (!bundle?.archive) return;
+
+	if (workspace.filesystem?.provider === 'local') {
+		logger?.debug('[sandbox-setup] skipping curated examples for local provider');
+		return;
+	}
+
 	const start = Date.now();
-	// Examples are nice-to-have — never block the build when loading them fails.
-	let exampleFiles: ExampleFile[];
-	let indexTxt: string;
-	try {
-		({ files: exampleFiles, indexTxt } = getExampleFiles());
-	} catch (error) {
-		logger?.warn('[sandbox-setup] curated examples unavailable, continuing without', {
-			error: error instanceof Error ? error.message : String(error),
+	const root = await getWorkspaceRoot(workspace);
+	const archivePath = `${root}/.templates.tar.gz`;
+	const examplesDir = `${root}/examples`;
+
+	if (workspace.filesystem) {
+		await workspace.filesystem.mkdir(examplesDir, { recursive: true });
+		await workspace.filesystem.writeFile(archivePath, bundle.archive, { recursive: true });
+	} else {
+		const mkdirResult = await runInSandbox(
+			workspace,
+			`mkdir -p '${escapeSingleQuotes(examplesDir)}'`,
+		);
+		if (mkdirResult.exitCode !== 0) {
+			logger?.warn('[sandbox-setup] failed to create examples/ dir', {
+				stderr: mkdirResult.stderr,
+			});
+			return;
+		}
+		await writeFileViaSandbox(workspace, archivePath, bundle.archive);
+	}
+
+	// Extract and clean up in one command so a partial state isn't left
+	// behind if `tar` exits non-zero. `rm -f` is always run; the exec's
+	// status is `tar`'s exit code. `2>&1` folds tar's stderr into stdout so
+	// the failure cause is still visible if the sandbox runtime drops stderr.
+	// Avoid the variable name `status` — it's a read-only builtin in zsh.
+	const extract = await runInSandbox(
+		workspace,
+		`tar -xzf '${escapeSingleQuotes(archivePath)}' -C '${escapeSingleQuotes(examplesDir)}' 2>&1; rc=$?; rm -f '${escapeSingleQuotes(archivePath)}'; exit $rc`,
+	);
+	if (extract.exitCode !== 0) {
+		logger?.warn('[sandbox-setup] failed to extract curated examples', {
+			exitCode: extract.exitCode,
+			stderr: extract.stderr,
+			stdout: extract.stdout,
+			archivePath,
+			archiveBytes: bundle.archive.byteLength,
+			archiveVersion: bundle.version,
 		});
 		return;
 	}
-	if (exampleFiles.length === 0) return;
-
-	const root = await getWorkspaceRoot(workspace);
-	const fileMap = new Map<string, string>();
-	fileMap.set('examples/index.txt', indexTxt);
-	for (const example of exampleFiles) {
-		fileMap.set(`examples/${example.filename}`, example.content);
-	}
-	await writeWorkspaceFiles(workspace, root, fileMap);
 
 	logger?.debug('[sandbox-setup] prepared curated examples', {
-		count: exampleFiles.length,
+		bytes: bundle.archive.byteLength,
+		version: bundle.version,
 		durationMs: Date.now() - start,
 	});
 }
@@ -395,7 +432,9 @@ export async function setupSandboxWorkspace(
 	// ── Write workspace files ──────────────────────────────────────────────
 
 	await writeWorkspaceFiles(workspace, root, files);
-	await writeCuratedExamples(workspace, context.logger);
+	// Curated examples are deliberately skipped here: the local provider is
+	// for dev iteration on the SDK itself; the builder agent operates fine
+	// without templates, same as a cold start with the CDN unreachable.
 
 	// npm install (must run after package.json is in place)
 	const npmResult = await runInSandbox(workspace, 'npm install --ignore-scripts', root);
