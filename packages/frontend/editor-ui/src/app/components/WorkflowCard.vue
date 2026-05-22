@@ -44,8 +44,7 @@ import {
 	N8nText,
 	N8nTooltip,
 } from '@n8n/design-system';
-import { useMCPStore } from '@/features/ai/mcpAccess/mcp.store';
-import { useMcp } from '@/features/ai/mcpAccess/composables/useMcp';
+import WorkflowCardMcpToggle from '@/features/ai/mcpAccess/components/WorkflowCardMcpToggle.vue';
 import { useWorkflowActivate } from '@/app/composables/useWorkflowActivate';
 import { createEventBus } from '@n8n/utils/event-bus';
 import { useDynamicCredentials } from '@/features/resolvers/composables/useDynamicCredentials';
@@ -59,8 +58,6 @@ const WORKFLOW_LIST_ITEM_ACTIONS = {
 	ARCHIVE: 'archive',
 	UNARCHIVE: 'unarchive',
 	MOVE_TO_FOLDER: 'moveToFolder',
-	ENABLE_MCP_ACCESS: 'enableMCPAccess',
-	REMOVE_MCP_ACCESS: 'removeMCPAccess',
 	UNPUBLISH: 'unpublish',
 	TOGGLE_FAVORITE: 'toggleFavorite',
 };
@@ -73,6 +70,8 @@ const props = withDefaults(
 		showOwnershipBadge?: boolean;
 		areTagsEnabled?: boolean;
 		isMcpEnabled?: boolean;
+		isMcpModuleActive?: boolean;
+		canManageInstanceMcp?: boolean;
 		areFoldersEnabled?: boolean;
 	}>(),
 	{
@@ -81,6 +80,8 @@ const props = withDefaults(
 		showOwnershipBadge: false,
 		areTagsEnabled: true,
 		isMcpEnabled: false,
+		isMcpModuleActive: false,
+		canManageInstanceMcp: false,
 		areFoldersEnabled: false,
 	},
 );
@@ -110,7 +111,6 @@ const locale = useI18n();
 const router = useRouter();
 const route = useRoute();
 const telemetry = useTelemetry();
-const mcp = useMcp();
 const { isEnabled: isDynamicCredentialsEnabled } = useDynamicCredentials();
 const { hasDependencies } = useDependencies();
 
@@ -120,16 +120,10 @@ const workflowsStore = useWorkflowsStore();
 const workflowsListStore = useWorkflowsListStore();
 const projectsStore = useProjectsStore();
 const foldersStore = useFoldersStore();
-const mcpStore = useMCPStore();
 const favoritesStore = useFavoritesStore();
 const workflowActivate = useWorkflowActivate();
 const hiddenBreadcrumbsItemsAsync = ref<Promise<PathItem[]>>(new Promise(() => {}));
 const cachedHiddenBreadcrumbsItems = ref<PathItem[]>([]);
-
-// We use this to optimistically update the MCP status in the UI
-// without needing to modify the workflow prop directly.
-// null means we haven't changed it yet
-const mcpToggleStatus = ref<boolean | null>(null);
 
 const resourceTypeLabel = computed(() => locale.baseText('generic.workflow').toLowerCase());
 const currentUser = computed(() => usersStore.currentUser ?? ({} as IUser));
@@ -258,25 +252,6 @@ const actions = computed(() => {
 		});
 	}
 
-	if (
-		props.isMcpEnabled &&
-		workflowPermissions.value.update &&
-		!props.readOnly &&
-		!props.data.isArchived
-	) {
-		if (isAvailableInMCP.value) {
-			items.push({
-				label: locale.baseText('workflows.item.disableMCPAccess'),
-				value: WORKFLOW_LIST_ITEM_ACTIONS.REMOVE_MCP_ACCESS,
-			});
-		} else {
-			items.push({
-				label: locale.baseText('workflows.item.enableMCPAccess'),
-				value: WORKFLOW_LIST_ITEM_ACTIONS.ENABLE_MCP_ACCESS,
-			});
-		}
-	}
-
 	return items;
 });
 const formattedCreatedAtDate = computed(() => {
@@ -288,12 +263,9 @@ const formattedCreatedAtDate = computed(() => {
 	);
 });
 
-const isAvailableInMCP = computed(() => {
-	if (mcpToggleStatus.value === null) {
-		return props.data.settings?.availableInMCP ?? false;
-	}
-	return mcpToggleStatus.value;
-});
+const canEditMcp = computed(
+	() => Boolean(workflowPermissions.value.update) && !props.readOnly && !props.data.isArchived,
+);
 
 const isSomeoneElsesWorkflow = computed(
 	() =>
@@ -394,12 +366,6 @@ async function onAction(action: string) {
 				homeProjectId: props.data.homeProject?.id,
 			});
 			break;
-		case WORKFLOW_LIST_ITEM_ACTIONS.ENABLE_MCP_ACCESS:
-			await toggleMCPAccess(true);
-			break;
-		case WORKFLOW_LIST_ITEM_ACTIONS.REMOVE_MCP_ACCESS:
-			await toggleMCPAccess(false);
-			break;
 		case WORKFLOW_LIST_ITEM_ACTIONS.UNPUBLISH:
 			await unpublishWorkflow();
 			break;
@@ -440,17 +406,6 @@ async function unpublishWorkflow() {
 			eventBus: unpublishEventBus,
 		},
 	});
-}
-
-async function toggleMCPAccess(enabled: boolean) {
-	try {
-		await mcpStore.toggleWorkflowMcpAccess(props.data.id, enabled);
-		mcpToggleStatus.value = enabled;
-		mcp.trackMcpAccessEnabledForWorkflow(props.data.id);
-	} catch (error) {
-		toast.showError(error, locale.baseText('workflowSettings.toggleMCP.error.title'));
-		return;
-	}
 }
 
 async function deleteWorkflow() {
@@ -650,20 +605,6 @@ const tags = computed(
 			</span>
 			<span v-show="data">
 				{{ locale.baseText('workflows.item.created') }} {{ formattedCreatedAtDate }}
-				<span v-if="props.isMcpEnabled && isAvailableInMCP">|</span>
-			</span>
-			<span
-				v-show="props.isMcpEnabled && isAvailableInMCP"
-				:class="[$style['description-cell'], $style['description-cell--mcp']]"
-				data-test-id="workflow-card-mcp"
-			>
-				<N8nTooltip
-					placement="right"
-					:content="locale.baseText('workflows.item.availableInMCP')"
-					data-test-id="workflow-card-mcp-tooltip"
-				>
-					<N8nIcon icon="mcp" size="medium"></N8nIcon>
-				</N8nTooltip>
 			</span>
 			<span
 				v-if="props.areTagsEnabled && data.tags && data.tags.length > 0"
@@ -736,6 +677,14 @@ const tags = computed(
 						locale.baseText('workflows.published')
 					}}</N8nText>
 				</div>
+				<WorkflowCardMcpToggle
+					:workflow-id="data.id"
+					:available-in-mcp="data.settings?.availableInMCP ?? false"
+					:can-edit="canEditMcp"
+					:is-mcp-enabled="props.isMcpEnabled"
+					:is-mcp-module-active="props.isMcpModuleActive"
+					:can-manage-instance-mcp="props.canManageInstanceMcp"
+				/>
 				<N8nActionToggle
 					:actions="actions"
 					placement="bottom-end"
@@ -819,15 +768,6 @@ const tags = computed(
 	background-color: var(--color--background--light-2);
 	border-color: var(--color--foreground--tint-1);
 	color: var(--color--text);
-}
-
-.description-cell--mcp {
-	display: inline-flex;
-	align-items: center;
-
-	&:hover {
-		color: var(--color--text);
-	}
 }
 
 .dynamicBadgeText {
