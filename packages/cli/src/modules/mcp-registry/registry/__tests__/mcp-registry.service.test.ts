@@ -19,6 +19,10 @@ function toMockEntity(server: McpRegistryServer): McpRegistryServerEntity {
 	return { ...toEntity(server), createdAt: now, updatedAt: now } as McpRegistryServerEntity;
 }
 
+function withId(server: McpRegistryServer, id: number): McpRegistryServer {
+	return { ...server, id };
+}
+
 type CreateServiceOptions = {
 	storedServers?: McpRegistryServer[] | null;
 	isLeader?: boolean;
@@ -42,7 +46,7 @@ function createService(options: CreateServiceOptions = {}) {
 		repository.findBy.mockResolvedValue([]);
 	} else {
 		const servers = options.storedServers ?? [notionMockServer, linearMockServer];
-		const entities = servers.map(toMockEntity);
+		const entities = servers.map((server, index) => ({ ...toMockEntity(server), id: index + 1 }));
 		repository.find.mockResolvedValue(entities);
 		repository.findBy.mockImplementation(async (where) => {
 			if (where && 'status' in where) {
@@ -59,7 +63,7 @@ function createService(options: CreateServiceOptions = {}) {
 	}
 
 	apiClient.fetchServersMetadata.mockResolvedValue([]);
-	apiClient.fetchServersByIds.mockResolvedValue([]);
+	apiClient.fetchServersBySlugs.mockResolvedValue([]);
 	apiClient.fetchAllServers.mockResolvedValue([notionMockServer, linearMockServer]);
 	repository.upsert.mockResolvedValue({} as never);
 
@@ -102,7 +106,7 @@ describe('McpRegistryService', () => {
 			await service.init();
 			const servers = await service.getAll();
 
-			expect(servers).toEqual([notionMockServer, linearMockServer]);
+			expect(servers).toEqual([withId(notionMockServer, 1), withId(linearMockServer, 2)]);
 		});
 
 		it('includes deprecated servers when includeDeprecated is true', async () => {
@@ -118,7 +122,11 @@ describe('McpRegistryService', () => {
 			await service.init();
 			const servers = await service.getAll({ includeDeprecated: true });
 
-			expect(servers).toEqual([notionMockServer, linearMockServer, deprecated]);
+			expect(servers).toEqual([
+				withId(notionMockServer, 1),
+				withId(linearMockServer, 2),
+				withId(deprecated, 3),
+			]);
 		});
 
 		it('returns server by slug and undefined for unknown slug', async () => {
@@ -128,7 +136,7 @@ describe('McpRegistryService', () => {
 			const notion = await service.get('notion');
 			const missing = await service.get('missing');
 
-			expect(notion).toEqual(notionMockServer);
+			expect(notion).toEqual(withId(notionMockServer, 1));
 			expect(missing).toBeUndefined();
 		});
 	});
@@ -164,12 +172,12 @@ describe('McpRegistryService', () => {
 			const setIntervalSpy = jest.spyOn(global, 'setInterval');
 			const metadata: McpRegistryServerMetadata[] = [
 				{
-					id: notionMockServer.id,
+					slug: notionMockServer.slug,
 					version: notionMockServer.version,
 					updatedAt: notionMockServer.updatedAt,
 				},
 				{
-					id: linearMockServer.id,
+					slug: linearMockServer.slug,
 					version: linearMockServer.version,
 					updatedAt: linearMockServer.updatedAt,
 				},
@@ -179,11 +187,42 @@ describe('McpRegistryService', () => {
 
 			await service.onLeaderTakeover();
 
-			expect(apiClient.fetchServersByIds).not.toHaveBeenCalled();
+			expect(apiClient.fetchServersBySlugs).not.toHaveBeenCalled();
 			expect(repository.upsert).not.toHaveBeenCalled();
 			expect(push.broadcast).not.toHaveBeenCalled();
 			expect(publisher.publishCommand).not.toHaveBeenCalled();
 			expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+
+			service.shutdown();
+		});
+
+		it('onLeaderTakeover deprecates servers missing from metadata', async () => {
+			const metadata: McpRegistryServerMetadata[] = [
+				{
+					slug: notionMockServer.slug,
+					version: notionMockServer.version,
+					updatedAt: notionMockServer.updatedAt,
+				},
+			];
+			const { service, apiClient, repository, push, publisher } = createService({
+				storedServers: [notionMockServer, linearMockServer],
+			});
+			apiClient.fetchServersMetadata.mockResolvedValue(metadata);
+
+			await service.onLeaderTakeover();
+
+			expect(apiClient.fetchServersBySlugs).not.toHaveBeenCalled();
+			expect(repository.upsert).toHaveBeenCalledTimes(1);
+			const upsertEntities = repository.upsert.mock.calls[0][0];
+			expect(upsertEntities).toEqual([
+				toEntity({
+					...linearMockServer,
+					id: 2,
+					status: 'deprecated',
+				}),
+			]);
+			expect(push.broadcast).toHaveBeenCalledWith({ type: 'nodeDescriptionUpdated', data: {} });
+			expect(publisher.publishCommand).toHaveBeenCalledWith({ command: 'reload-mcp-registry' });
 
 			service.shutdown();
 		});
@@ -196,12 +235,12 @@ describe('McpRegistryService', () => {
 			};
 			const metadata: McpRegistryServerMetadata[] = [
 				{
-					id: notionMockServer.id,
+					slug: notionMockServer.slug,
 					version: notionMockServer.version,
 					updatedAt: notionMockServer.updatedAt,
 				},
 				{
-					id: linearMockServer.id,
+					slug: linearMockServer.slug,
 					version: linearMockServer.version,
 					updatedAt: linearMockServer.updatedAt,
 				},
@@ -210,15 +249,15 @@ describe('McpRegistryService', () => {
 				storedServers: [staleNotion, linearMockServer],
 			});
 			apiClient.fetchServersMetadata.mockResolvedValue(metadata);
-			apiClient.fetchServersByIds.mockResolvedValue([notionMockServer]);
+			apiClient.fetchServersBySlugs.mockResolvedValue([notionMockServer]);
 
 			await service.onLeaderTakeover();
 
 			expect(apiClient.fetchAllServers).not.toHaveBeenCalled();
-			expect(apiClient.fetchServersByIds).toHaveBeenCalledWith([notionMockServer.id]);
+			expect(apiClient.fetchServersBySlugs).toHaveBeenCalledWith([notionMockServer.slug]);
 			expect(repository.upsert).toHaveBeenCalledTimes(1);
 			const upsertEntities = repository.upsert.mock.calls[0][0];
-			expect(upsertEntities).toEqual([notionMockServer].map(toEntity));
+			expect(upsertEntities).toEqual([{ ...toEntity(notionMockServer), id: 1 }]);
 			expect(push.broadcast).toHaveBeenCalledWith({ type: 'nodeDescriptionUpdated', data: {} });
 			expect(publisher.publishCommand).toHaveBeenCalledWith({ command: 'reload-mcp-registry' });
 

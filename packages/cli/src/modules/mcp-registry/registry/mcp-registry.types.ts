@@ -2,8 +2,9 @@ import type { McpRegistryServerEntity } from './mcp-registry-server.entity';
 
 type McpRegistryServerUpsertRow = Pick<
 	McpRegistryServerEntity,
-	'id' | 'slug' | 'status' | 'version' | 'registryUpdatedAt' | 'data'
->;
+	'slug' | 'status' | 'version' | 'registryUpdatedAt' | 'data'
+> &
+	Partial<Pick<McpRegistryServerEntity, 'id'>>;
 
 const serverStatuses = ['active', 'deprecated'] as const;
 
@@ -13,7 +14,7 @@ type McpRegistryServerStatus = (typeof serverStatuses)[number];
  * The shape of an entry returned by the MCP server registry.
  */
 export type McpRegistryServer = {
-	id: number;
+	id?: number;
 	name: string;
 	slug: string;
 	title: string;
@@ -31,6 +32,8 @@ export type McpRegistryServer = {
 	status: McpRegistryServerStatus;
 	tags?: string[];
 };
+
+export type McpRegistryApiServer = Omit<McpRegistryServer, 'id'>;
 
 export type McpRegistryIcon = {
 	src: string;
@@ -63,14 +66,18 @@ export function toEntity(server: McpRegistryServer): McpRegistryServerUpsertRow 
 		mappedStatus = 'deprecated';
 	}
 
-	return {
-		id,
+	const row: McpRegistryServerUpsertRow = {
 		slug,
 		status: mappedStatus,
 		version,
 		registryUpdatedAt: new Date(updatedAt),
 		data: rest,
 	};
+	if (id !== undefined) {
+		row.id = id;
+	}
+
+	return row;
 }
 
 export function fromEntity(entity: McpRegistryServerEntity): McpRegistryServer {
