@@ -1,25 +1,40 @@
-import { LlmWireServer } from '../llm-wire-server';
+import type { Logger } from '@n8n/backend-common';
+import type { EvalLlmMockHandler } from 'n8n-core';
+import type { INode } from 'n8n-workflow';
 
-async function postChatCompletion(url: string, body: unknown): Promise<Response> {
-	return await fetch(`${url}/v1/chat/completions`, {
+import { type InterceptedTurn, LlmWireServer } from '../llm-wire-server';
+
+async function postChatCompletion(url: string, path: string, body: unknown): Promise<Response> {
+	return await fetch(`${url}${path}`, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify(body),
 	});
 }
 
+function makeSubNode(overrides: Partial<INode> & { name: string }): INode {
+	return {
+		id: `node-${overrides.name}`,
+		typeVersion: 1,
+		position: [0, 0] as [number, number],
+		parameters: {},
+		type: '@n8n/n8n-nodes-langchain.lmChatOpenAi',
+		...overrides,
+	};
+}
+
 describe('LlmWireServer', () => {
 	let server: LlmWireServer;
 
-	beforeEach(() => {
-		server = new LlmWireServer();
-	});
-
 	afterEach(async () => {
-		await server.stop();
+		await server?.stop();
 	});
 
 	describe('lifecycle', () => {
+		beforeEach(() => {
+			server = new LlmWireServer();
+		});
+
 		it('binds to 127.0.0.1 on an OS-assigned port', async () => {
 			const url = await server.start();
 			expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
@@ -52,27 +67,31 @@ describe('LlmWireServer', () => {
 		});
 	});
 
-	describe('POST /v1/chat/completions', () => {
-		it('returns a 200 with a chat.completion envelope', async () => {
+	describe('POST /eval/:root/v1/chat/completions — stub fallback', () => {
+		beforeEach(() => {
+			server = new LlmWireServer();
+		});
+
+		it('returns a chat.completion envelope when no mock handler is attached', async () => {
 			const url = await server.start();
 
-			const response = await postChatCompletion(url, {
+			const response = await postChatCompletion(url, '/eval/Agent/v1/chat/completions', {
 				model: 'gpt-4o-mini',
-				messages: [{ role: 'user', content: 'hello' }],
+				messages: [{ role: 'user', content: 'hi' }],
 			});
 			const body = (await response.json()) as Record<string, unknown>;
 
 			expect(response.status).toBe(200);
 			expect(body.object).toBe('chat.completion');
 			expect(body.model).toBe('gpt-4o-mini');
-			expect(typeof body.id).toBe('string');
-			expect(Array.isArray(body.choices)).toBe(true);
+			const choice = (body.choices as Array<{ message: { content: string } }>)[0];
+			expect(choice.message.content).toContain('eval wire server stub');
 		});
 
-		it('echoes the request model in the response', async () => {
+		it('echoes the request model in the stub envelope', async () => {
 			const url = await server.start();
 
-			const response = await postChatCompletion(url, {
+			const response = await postChatCompletion(url, '/eval/Agent/v1/chat/completions', {
 				model: 'gpt-5',
 				messages: [],
 			});
@@ -80,39 +99,538 @@ describe('LlmWireServer', () => {
 
 			expect(body.model).toBe('gpt-5');
 		});
+	});
 
-		it('falls back to a default model when the body omits one', async () => {
+	describe('POST /eval/:root/v1/chat/completions — mock handler integration', () => {
+		const subNode = makeSubNode({ name: 'OpenAI Chat Model' });
+
+		it('calls the mock handler with the synthetic OpenAI request shape', async () => {
+			const mockHandler = jest
+				.fn<ReturnType<EvalLlmMockHandler>, Parameters<EvalLlmMockHandler>>()
+				.mockResolvedValue({
+					body: { content: 'handler said hi' },
+					headers: { 'content-type': 'application/json' },
+					statusCode: 200,
+				});
+			server = new LlmWireServer({
+				mockHandler,
+				rootToSubNode: new Map([['Agent', subNode]]),
+			});
 			const url = await server.start();
 
-			const response = await postChatCompletion(url, { messages: [] });
-			const body = (await response.json()) as Record<string, unknown>;
+			await postChatCompletion(url, '/eval/Agent/v1/chat/completions', {
+				model: 'gpt-4o',
+				messages: [{ role: 'user', content: 'ping' }],
+			});
 
-			expect(body.model).toBe('gpt-4o-mini');
+			expect(mockHandler).toHaveBeenCalledTimes(1);
+			const [requestOptions, node] = mockHandler.mock.calls[0];
+			expect(requestOptions.url).toBe('https://api.openai.com/v1/chat/completions');
+			expect(requestOptions.method).toBe('POST');
+			expect(requestOptions.body).toEqual({
+				model: 'gpt-4o',
+				messages: [{ role: 'user', content: 'ping' }],
+			});
+			expect(node).toBe(subNode);
 		});
 
-		it('includes a single assistant choice with finish_reason="stop"', async () => {
+		it('forwards the handler content into the chat.completion envelope', async () => {
+			const mockHandler = jest.fn().mockResolvedValue({
+				body: { content: 'mocked assistant reply' },
+				headers: {},
+				statusCode: 200,
+			}) as unknown as EvalLlmMockHandler;
+			server = new LlmWireServer({
+				mockHandler,
+				rootToSubNode: new Map([['Agent', subNode]]),
+			});
 			const url = await server.start();
 
-			const response = await postChatCompletion(url, {
+			const response = await postChatCompletion(url, '/eval/Agent/v1/chat/completions', {
 				model: 'gpt-4o',
 				messages: [{ role: 'user', content: 'ping' }],
 			});
 			const body = (await response.json()) as {
+				choices: Array<{ message: { role: string; content: string }; finish_reason: string }>;
+			};
+
+			expect(response.status).toBe(200);
+			expect(body.choices[0].message.content).toBe('mocked assistant reply');
+			expect(body.choices[0].finish_reason).toBe('stop');
+		});
+
+		it('fires onIntercept with the rootName attribution key', async () => {
+			const intercepts: InterceptedTurn[] = [];
+			const mockHandler = jest.fn().mockResolvedValue({
+				body: { content: 'reply' },
+				headers: {},
+				statusCode: 200,
+			}) as unknown as EvalLlmMockHandler;
+
+			server = new LlmWireServer({
+				mockHandler,
+				rootToSubNode: new Map([['LLM Chain', subNode]]),
+				onIntercept: (t) => intercepts.push(t),
+			});
+			const url = await server.start();
+
+			await postChatCompletion(url, '/eval/LLM%20Chain/v1/chat/completions', {
+				model: 'gpt-4o',
+				messages: [{ role: 'user', content: 'ping' }],
+			});
+
+			expect(intercepts).toHaveLength(1);
+			expect(intercepts[0].rootName).toBe('LLM Chain');
+			expect(intercepts[0].method).toBe('POST');
+			expect(intercepts[0].nodeType).toBe(subNode.type);
+			expect(intercepts[0].mockResponse).toEqual({ content: 'reply' });
+		});
+
+		it('still returns 200 with a valid envelope when onIntercept throws (ledger failure is isolated)', async () => {
+			const warn = jest.fn();
+			const mockHandler = jest.fn().mockResolvedValue({
+				body: { content: 'reply' },
+				headers: {},
+				statusCode: 200,
+			}) as unknown as EvalLlmMockHandler;
+
+			server = new LlmWireServer({
+				mockHandler,
+				rootToSubNode: new Map([['Agent', subNode]]),
+				onIntercept: () => {
+					throw new Error('ledger disk full');
+				},
+				logger: { warn } as unknown as Logger,
+			});
+			const url = await server.start();
+
+			const response = await postChatCompletion(url, '/eval/Agent/v1/chat/completions', {
+				model: 'gpt-4o',
+				messages: [{ role: 'user', content: 'ping' }],
+			});
+			const body = (await response.json()) as {
+				object: string;
+				choices: Array<{ message: { content: string } }>;
+			};
+
+			// Envelope is intact — the SDK must not see the ledger failure.
+			expect(response.status).toBe(200);
+			expect(body.object).toBe('chat.completion');
+			expect(body.choices[0].message.content).toBe('reply');
+			// Logger sees the diagnostic warning.
+			expect(warn).toHaveBeenCalledTimes(1);
+			expect(warn.mock.calls[0][0]).toContain('ledger write failed');
+			expect(warn.mock.calls[0][0]).toContain('ledger disk full');
+		});
+
+		it('records an isolated deep copy of the request body in the ledger', async () => {
+			const intercepts: InterceptedTurn[] = [];
+			const mockHandler = jest.fn().mockResolvedValue({
+				body: { content: 'reply' },
+				headers: {},
+				statusCode: 200,
+			}) as unknown as EvalLlmMockHandler;
+
+			server = new LlmWireServer({
+				mockHandler,
+				rootToSubNode: new Map([['Agent', subNode]]),
+				onIntercept: (t) => intercepts.push(t),
+			});
+			const url = await server.start();
+
+			await postChatCompletion(url, '/eval/Agent/v1/chat/completions', {
+				model: 'gpt-4o',
+				messages: [{ role: 'user', content: 'ping' }],
+			});
+
+			expect(intercepts).toHaveLength(1);
+			const recordedBody = intercepts[0].requestBody as {
+				messages: Array<{ content: string }>;
+			};
+			// Mutating the recorded entry must not affect a freshly-served
+			// request — proves the entry is owned by the ledger consumer, not
+			// shared with later route handling.
+			recordedBody.messages[0].content = 'mutated';
+
+			await postChatCompletion(url, '/eval/Agent/v1/chat/completions', {
+				model: 'gpt-4o',
+				messages: [{ role: 'user', content: 'pong' }],
+			});
+
+			expect(intercepts).toHaveLength(2);
+			const secondBody = intercepts[1].requestBody as {
+				messages: Array<{ content: string }>;
+			};
+			expect(secondBody.messages[0].content).toBe('pong');
+		});
+
+		it('returns 500 with an OpenAI error envelope when the mock handler throws', async () => {
+			const error = jest.fn();
+			const mockHandler = jest
+				.fn()
+				.mockRejectedValue(new Error('LLM rate-limited')) as unknown as EvalLlmMockHandler;
+
+			server = new LlmWireServer({
+				mockHandler,
+				rootToSubNode: new Map([['Agent', subNode]]),
+				logger: { error } as unknown as Logger,
+			});
+			const url = await server.start();
+
+			const response = await postChatCompletion(url, '/eval/Agent/v1/chat/completions', {
+				model: 'gpt-4o',
+				messages: [],
+			});
+			const body = (await response.json()) as { error: Record<string, unknown> };
+
+			expect(response.status).toBe(500);
+			expect(body.error.type).toBe('eval_wire_server_error');
+			expect(body.error.message).toContain('LLM rate-limited');
+			expect(error).toHaveBeenCalledTimes(1);
+			expect(error.mock.calls[0][0]).toContain('LLM rate-limited');
+		});
+
+		it('falls back to a synthetic sub-node when rootToSubNode has no entry', async () => {
+			const warn = jest.fn();
+			const mockHandler = jest.fn().mockResolvedValue({
+				body: { content: 'reply' },
+				headers: {},
+				statusCode: 200,
+			}) as unknown as EvalLlmMockHandler;
+			server = new LlmWireServer({
+				mockHandler,
+				rootToSubNode: new Map(),
+				logger: { warn } as unknown as Logger,
+			});
+			const url = await server.start();
+
+			await postChatCompletion(url, '/eval/Unmapped/v1/chat/completions', {
+				model: 'gpt-4o',
+				messages: [],
+			});
+
+			expect(warn).toHaveBeenCalledTimes(1);
+			expect(warn.mock.calls[0][0]).toContain('Unmapped');
+			const [, node] = (mockHandler as unknown as jest.Mock).mock.calls[0];
+			expect(node.name).toBe('Unmapped');
+			expect(node.type).toBe('@n8n/eval-wire-server.unknown-vendor-llm');
+		});
+
+		it('decodes URL-encoded root names with special characters', async () => {
+			const mockHandler = jest.fn().mockResolvedValue({
+				body: { content: 'reply' },
+				headers: {},
+				statusCode: 200,
+			}) as unknown as EvalLlmMockHandler;
+			const rootName = 'My Agent/v1 (special)';
+			server = new LlmWireServer({
+				mockHandler,
+				rootToSubNode: new Map([[rootName, subNode]]),
+			});
+			const url = await server.start();
+
+			const response = await postChatCompletion(
+				url,
+				`/eval/${encodeURIComponent(rootName)}/v1/chat/completions`,
+				{ model: 'gpt-4o', messages: [] },
+			);
+
+			expect(response.status).toBe(200);
+			expect((mockHandler as unknown as jest.Mock).mock.calls[0][1]).toBe(subNode);
+		});
+
+		it.each([
+			['literal % in the root name', '100% Off Agent'],
+			['encoded % sequence in the root name', '50%25 cohort'],
+			['only-special-chars root', '%&?#='],
+		])('handles %s without a double-decode (no URIError)', async (_label, rootName) => {
+			const mockHandler = jest.fn().mockResolvedValue({
+				body: { content: 'reply' },
+				headers: {},
+				statusCode: 200,
+			}) as unknown as EvalLlmMockHandler;
+			server = new LlmWireServer({
+				mockHandler,
+				rootToSubNode: new Map([[rootName, subNode]]),
+			});
+			const url = await server.start();
+
+			const response = await postChatCompletion(
+				url,
+				`/eval/${encodeURIComponent(rootName)}/v1/chat/completions`,
+				{ model: 'gpt-4o', messages: [] },
+			);
+
+			// Pre-fix, a literal `%` after Express's single decode would have
+			// triggered URIError in the wire-server's own decodeURIComponent
+			// and the response would have surfaced as 500 (or worse, a 404 if
+			// the route never matched).
+			expect(response.status).toBe(200);
+			expect((mockHandler as unknown as jest.Mock).mock.calls[0][1]).toBe(subNode);
+		});
+	});
+
+	describe('POST /v1/chat/completions — unrouted prefix', () => {
+		beforeEach(() => {
+			server = new LlmWireServer();
+		});
+
+		it('returns 500 with an OpenAI error envelope explaining the misconfiguration', async () => {
+			const url = await server.start();
+
+			const response = await postChatCompletion(url, '/v1/chat/completions', {
+				model: 'gpt-4o',
+				messages: [],
+			});
+			const body = (await response.json()) as { error: { message: string } };
+
+			expect(response.status).toBe(500);
+			expect(body.error.message).toContain('/eval/<root>/');
+		});
+	});
+
+	// SSE branch — switches when the inbound body has `stream: true`. The spec
+	// is strict on chunk semantics; the openai SDK throws opaque `BadStream`
+	// errors when the envelope is malformed, so the assertions here mirror
+	// what the SDK validates internally.
+	describe('POST /eval/:root/v1/chat/completions — SSE branch (stream: true)', () => {
+		const subNode = makeSubNode({ name: 'OpenAI Chat Model' });
+
+		async function readSseChunks(url: string, path: string, body: unknown) {
+			const response = await fetch(`${url}${path}`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+				body: JSON.stringify(body),
+			});
+			const text = await response.text();
+			const frames = text
+				.split('\n\n')
+				.map((f) => f.trim())
+				.filter((f) => f.startsWith('data: '))
+				.map((f) => f.slice('data: '.length));
+			return { response, frames };
+		}
+
+		it('returns Content-Type: text/event-stream and a [DONE] terminator', async () => {
+			const mockHandler = jest.fn().mockResolvedValue({
+				body: { content: 'streamed reply' },
+				headers: {},
+				statusCode: 200,
+			}) as unknown as EvalLlmMockHandler;
+			server = new LlmWireServer({
+				mockHandler,
+				rootToSubNode: new Map([['Agent', subNode]]),
+			});
+			const url = await server.start();
+
+			const { response, frames } = await readSseChunks(url, '/eval/Agent/v1/chat/completions', {
+				model: 'gpt-4o',
+				stream: true,
+				messages: [{ role: 'user', content: 'hi' }],
+			});
+
+			expect(response.status).toBe(200);
+			expect(response.headers.get('content-type')).toMatch(/text\/event-stream/);
+			expect(frames[frames.length - 1]).toBe('[DONE]');
+		});
+
+		it('emits chat.completion.chunk frames terminated with a stop finish_reason', async () => {
+			const mockHandler = jest.fn().mockResolvedValue({
+				body: { content: 'hello via SSE' },
+				headers: {},
+				statusCode: 200,
+			}) as unknown as EvalLlmMockHandler;
+			server = new LlmWireServer({
+				mockHandler,
+				rootToSubNode: new Map([['Agent', subNode]]),
+			});
+			const url = await server.start();
+
+			const { frames } = await readSseChunks(url, '/eval/Agent/v1/chat/completions', {
+				model: 'gpt-4o',
+				stream: true,
+				messages: [{ role: 'user', content: 'hi' }],
+			});
+
+			const dataFrames = frames.filter((f) => f !== '[DONE]').map((f) => JSON.parse(f));
+			expect(dataFrames.every((f) => f.object === 'chat.completion.chunk')).toBe(true);
+
+			const ids = new Set(dataFrames.map((f) => f.id));
+			expect(ids.size).toBe(1);
+
+			const contentChunk = dataFrames.find((f) => f.choices[0].delta.content === 'hello via SSE');
+			expect(contentChunk).toBeDefined();
+
+			const terminal = dataFrames[dataFrames.length - 1];
+			expect(terminal.choices[0].finish_reason).toBe('stop');
+		});
+
+		it('streams tool_calls with first-chunk id+name and a terminal tool_calls finish_reason', async () => {
+			const mockHandler = jest.fn().mockResolvedValue({
+				body: {
+					tool_calls: [
+						{ id: 'call_1', function: { name: 'get_weather', arguments: '{"city":"NYC"}' } },
+					],
+				},
+				headers: {},
+				statusCode: 200,
+			}) as unknown as EvalLlmMockHandler;
+			server = new LlmWireServer({
+				mockHandler,
+				rootToSubNode: new Map([['Agent', subNode]]),
+			});
+			const url = await server.start();
+
+			const { frames } = await readSseChunks(url, '/eval/Agent/v1/chat/completions', {
+				model: 'gpt-4o',
+				stream: true,
+				messages: [{ role: 'user', content: 'weather in NYC?' }],
+				tools: [
+					{
+						type: 'function',
+						function: { name: 'get_weather', parameters: { type: 'object' } },
+					},
+				],
+			});
+
+			const dataFrames = frames.filter((f) => f !== '[DONE]').map((f) => JSON.parse(f));
+
+			const firstToolFrame = dataFrames.find(
+				(f) => f.choices[0].delta.tool_calls?.[0]?.id === 'call_1',
+			);
+			expect(firstToolFrame).toBeDefined();
+			expect(firstToolFrame.choices[0].delta.tool_calls[0].function.name).toBe('get_weather');
+
+			const argsFrame = dataFrames.find(
+				(f) => f.choices[0].delta.tool_calls?.[0]?.function?.arguments === '{"city":"NYC"}',
+			);
+			expect(argsFrame).toBeDefined();
+			// Args frame MUST NOT repeat id or name.
+			expect(argsFrame.choices[0].delta.tool_calls[0].id).toBeUndefined();
+			expect(argsFrame.choices[0].delta.tool_calls[0].function.name).toBeUndefined();
+
+			const terminal = dataFrames[dataFrames.length - 1];
+			expect(terminal.choices[0].finish_reason).toBe('tool_calls');
+		});
+
+		it('attributes the streamed turn against the requested root in onIntercept', async () => {
+			const intercepts: InterceptedTurn[] = [];
+			const mockHandler = jest.fn().mockResolvedValue({
+				body: { content: 'streamed' },
+				headers: {},
+				statusCode: 200,
+			}) as unknown as EvalLlmMockHandler;
+			server = new LlmWireServer({
+				mockHandler,
+				rootToSubNode: new Map([['Agent', subNode]]),
+				onIntercept: (t) => intercepts.push(t),
+			});
+			const url = await server.start();
+
+			await readSseChunks(url, '/eval/Agent/v1/chat/completions', {
+				model: 'gpt-4o',
+				stream: true,
+				messages: [],
+			});
+
+			expect(intercepts).toHaveLength(1);
+			expect(intercepts[0].rootName).toBe('Agent');
+		});
+
+		it('uses the no-handler stub for streaming when no mock handler is attached', async () => {
+			server = new LlmWireServer();
+			const url = await server.start();
+
+			const { response, frames } = await readSseChunks(url, '/eval/Agent/v1/chat/completions', {
+				model: 'gpt-4o',
+				stream: true,
+				messages: [],
+			});
+
+			expect(response.headers.get('content-type')).toMatch(/text\/event-stream/);
+			const dataFrames = frames.filter((f) => f !== '[DONE]').map((f) => JSON.parse(f));
+			const stubFrame = dataFrames.find(
+				(f) =>
+					typeof f.choices[0].delta.content === 'string' &&
+					f.choices[0].delta.content.includes('eval wire server stub'),
+			);
+			expect(stubFrame).toBeDefined();
+		});
+
+		it('returns a JSON error envelope (not SSE) when the mock handler throws on a streaming request', async () => {
+			const mockHandler = jest
+				.fn()
+				.mockRejectedValue(new Error('LLM offline')) as unknown as EvalLlmMockHandler;
+			server = new LlmWireServer({
+				mockHandler,
+				rootToSubNode: new Map([['Agent', subNode]]),
+			});
+			const url = await server.start();
+
+			const response = await fetch(`${url}/eval/Agent/v1/chat/completions`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ model: 'gpt-4o', stream: true, messages: [] }),
+			});
+			// SDK clients on a 500 short-circuit before iterating the stream, so
+			// returning a JSON error envelope here keeps both streaming and
+			// non-streaming code paths happy.
+			expect(response.status).toBe(500);
+			const body = (await response.json()) as { error: { message: string } };
+			expect(body.error.message).toContain('LLM offline');
+		});
+	});
+
+	// Non-streaming tool_calls: the same envelope shape the agent-side SDK
+	// expects when stream:false. SDKs use `finish_reason: 'tool_calls'` to
+	// branch into tool-execution; we must set it whenever tool_calls is present.
+	describe('POST /eval/:root/v1/chat/completions — tool_calls (non-streaming)', () => {
+		const subNode = makeSubNode({ name: 'OpenAI Chat Model' });
+
+		it('emits tool_calls + content:null + finish_reason: tool_calls on the message', async () => {
+			const mockHandler = jest.fn().mockResolvedValue({
+				body: {
+					tool_calls: [{ id: 'call_1', function: { name: 'lookup', arguments: '{"q":"hi"}' } }],
+				},
+				headers: {},
+				statusCode: 200,
+			}) as unknown as EvalLlmMockHandler;
+			server = new LlmWireServer({
+				mockHandler,
+				rootToSubNode: new Map([['Agent', subNode]]),
+			});
+			const url = await server.start();
+
+			const response = await postChatCompletion(url, '/eval/Agent/v1/chat/completions', {
+				model: 'gpt-4o',
+				messages: [{ role: 'user', content: 'lookup hi' }],
+				tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }],
+			});
+
+			expect(response.status).toBe(200);
+			const body = (await response.json()) as {
 				choices: Array<{
-					index: number;
-					message: { role: string; content: string };
+					message: {
+						role: string;
+						content: string | null;
+						tool_calls: Array<{
+							id: string;
+							type: string;
+							function: { name: string; arguments: string };
+						}>;
+					};
 					finish_reason: string;
 				}>;
 			};
-
-			expect(body.choices).toHaveLength(1);
-			expect(body.choices[0]).toEqual(
-				expect.objectContaining({
-					index: 0,
-					message: expect.objectContaining({ role: 'assistant' }),
-					finish_reason: 'stop',
-				}),
-			);
+			const choice = body.choices[0];
+			expect(choice.message.role).toBe('assistant');
+			expect(choice.message.content).toBeNull();
+			expect(choice.message.tool_calls[0]).toMatchObject({
+				id: 'call_1',
+				type: 'function',
+				function: { name: 'lookup', arguments: '{"q":"hi"}' },
+			});
+			expect(choice.finish_reason).toBe('tool_calls');
 		});
 	});
 });
