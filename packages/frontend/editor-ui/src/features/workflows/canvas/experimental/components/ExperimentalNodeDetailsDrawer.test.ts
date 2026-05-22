@@ -9,6 +9,7 @@ import {
 	useWorkflowDocumentStore,
 	createWorkflowDocumentId,
 } from '@/app/stores/workflowDocument.store';
+import { WorkflowDocumentStoreKey } from '@/app/constants/injectionKeys';
 import { createTestingPinia } from '@pinia/testing';
 import ExperimentalNodeDetailsDrawer from './ExperimentalNodeDetailsDrawer.vue';
 import { nextTick, shallowRef } from 'vue';
@@ -22,13 +23,12 @@ vi.mock('@/app/stores/workflowDocument.store', async () => {
 	};
 });
 
-const renderComponent = createComponentRenderer(ExperimentalNodeDetailsDrawer);
-
 describe('ExperimentalNodeDetailsDrawer', () => {
 	let pinia: ReturnType<typeof createTestingPinia>;
 	let workflowsStore: ReturnType<typeof useWorkflowsStore>;
 	let nodeTypesStore: ReturnType<typeof useNodeTypesStore>;
 	let ndvStore: ReturnType<typeof useNDVStore>;
+	let renderComponent: ReturnType<typeof createComponentRenderer>;
 
 	const mockNodes = [
 		createTestNode({
@@ -53,7 +53,8 @@ describe('ExperimentalNodeDetailsDrawer', () => {
 			createWorkflowDocumentId(workflowsStore.workflowId),
 		);
 		workflowDocumentStore.setNodes(mockNodes);
-		vi.mocked(injectWorkflowDocumentStore).mockReturnValue(shallowRef(workflowDocumentStore));
+		const workflowDocumentStoreRef = shallowRef(workflowDocumentStore);
+		vi.mocked(injectWorkflowDocumentStore).mockReturnValue(workflowDocumentStoreRef);
 		nodeTypesStore = useNodeTypesStore(pinia);
 		nodeTypesStore.setNodeTypes([
 			{
@@ -68,7 +69,14 @@ describe('ExperimentalNodeDetailsDrawer', () => {
 				description: '',
 			},
 		]);
-		ndvStore = useNDVStore();
+		ndvStore = useNDVStore(createWorkflowDocumentId(workflowsStore.workflowId));
+		renderComponent = createComponentRenderer(ExperimentalNodeDetailsDrawer, {
+			global: {
+				provide: {
+					[WorkflowDocumentStoreKey as symbol]: workflowDocumentStoreRef,
+				},
+			},
+		});
 	});
 
 	it('should show updated parameter after closing NDV', async () => {

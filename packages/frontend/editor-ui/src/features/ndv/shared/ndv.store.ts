@@ -26,8 +26,10 @@ import {
 	createWorkflowDocumentId,
 	type WorkflowDocumentId,
 } from '@/app/stores/workflowDocument.store';
-import { computed, ref } from 'vue';
+import { computed, ref, type ShallowRef } from 'vue';
 import type { TelemetryNdvSource } from '@/app/types/telemetry';
+import { injectStrict } from '@/app/utils/injectStrict';
+import { WorkflowDocumentStoreKey } from '@/app/constants/injectionKeys';
 
 export type NDVStoreId = WorkflowDocumentId;
 
@@ -489,6 +491,13 @@ export function disposeNDVStore(store: NDVStore) {
 	}
 }
 
-export function injectNDVStore(): ReturnType<typeof useNDVStore> {
-	return useNDVStore();
+export function injectNDVStore(): ShallowRef<ReturnType<typeof useNDVStore>> {
+	const workflowsStore = useWorkflowsStore();
+	const workflowDocumentStoreRef = injectStrict(WorkflowDocumentStoreKey);
+	return computed(() => {
+		const documentId =
+			workflowDocumentStoreRef.value?.documentId ??
+			createWorkflowDocumentId(workflowsStore.workflowId);
+		return useNDVStore(documentId);
+	});
 }

@@ -18,6 +18,7 @@ import {
 	injectWorkflowDocumentStore,
 	useWorkflowDocumentStore,
 } from '@/app/stores/workflowDocument.store';
+import { WorkflowDocumentStoreKey } from '@/app/constants/injectionKeys';
 
 vi.mock('@/app/stores/workflowDocument.store', async () => {
 	const actual = await vi.importActual('@/app/stores/workflowDocument.store');
@@ -56,13 +57,14 @@ const renderNodeSettings = (runData?: IRunData) => {
 	const workflowsStore = useWorkflowsStore();
 	const workflowState = useWorkflowState();
 	const nodeTypesStore = useNodeTypesStore();
-	const ndvStore = useNDVStore();
 	const workflowDocumentStore = useWorkflowDocumentStore(createWorkflowDocumentId(workflow.id));
 
 	workflowDocumentStore.hydrate(workflow);
 	workflowsStore.setWorkflowId(workflow.id);
 	nodeTypesStore.setNodeTypes([httpNodeType]);
+	const ndvStore = useNDVStore(createWorkflowDocumentId(workflow.id));
 	ndvStore.activeNodeName = httpNode.name;
+	const workflowDocumentStoreRef = shallowRef(workflowDocumentStore);
 
 	if (runData) {
 		workflowState.setWorkflowExecutionData({
@@ -91,6 +93,9 @@ const renderNodeSettings = (runData?: IRunData) => {
 
 	return createComponentRenderer(NodeSettings, {
 		global: {
+			provide: {
+				[WorkflowDocumentStoreKey as symbol]: workflowDocumentStoreRef,
+			},
 			stubs: {
 				NodeTitle: true,
 				NodeExecuteButton: true,

@@ -40,7 +40,7 @@ async function createPiniaStore(isActiveNode: boolean) {
 
 	const workflowsStore = useWorkflowsStore();
 	const nodeTypesStore = useNodeTypesStore();
-	const ndvStore = useNDVStore();
+	const ndvStore = useNDVStore(createWorkflowDocumentId(workflow.id));
 
 	nodeTypesStore.setNodeTypes(defaultNodeDescriptions);
 	workflowsStore.setWorkflowId(workflow.id);
@@ -63,6 +63,7 @@ async function createPiniaStore(isActiveNode: boolean) {
 		pinia,
 		workflow,
 		workflowDocumentStoreRef,
+		ndvStore,
 		nodeName: node.name,
 	};
 }
@@ -148,8 +149,8 @@ describe('NodeDetailsView', () => {
 		});
 
 		test('should unregister keydown listener on unmount', async () => {
-			const { pinia, workflow, workflowDocumentStoreRef, nodeName } = await createPiniaStore(false);
-			const ndvStore = useNDVStore(pinia);
+			const { pinia, workflow, workflowDocumentStoreRef, ndvStore, nodeName } =
+				await createPiniaStore(false);
 
 			const renderComponent = createComponentRenderer(NodeDetailsView, {
 				global: {

@@ -32,7 +32,6 @@ import type { WorkflowDocumentStore } from '@/app/stores/workflowDocument.store'
 const route = useRoute();
 const rootStore = useRootStore();
 const settingsStore = useSettingsStore();
-const ndvStore = useNDVStore();
 const { setAppZIndexes } = useStyles();
 const { toastBottomOffset, toastRightOffset, askAiFloatingButtonBottomOffset } =
 	useFloatingUiOffsets();
@@ -58,7 +57,13 @@ const currentWorkflowDocumentStore = shallowRef<WorkflowDocumentStore | null>(nu
 provide(WorkflowIdKey, workflowId);
 provide(WorkflowDocumentStoreKey, currentWorkflowDocumentStore);
 
-useTelemetryContext({ ndv_source: computed(() => ndvStore.lastSetActiveNodeSource) });
+useTelemetryContext({
+	ndv_source: computed(() => {
+		const workflowDocumentStore = currentWorkflowDocumentStore.value;
+		if (!workflowDocumentStore) return undefined;
+		return useNDVStore(workflowDocumentStore.documentId).lastSetActiveNodeSource;
+	}),
+});
 
 onMounted(async () => {
 	setAppZIndexes();

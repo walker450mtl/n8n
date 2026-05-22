@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { shallowRef } from 'vue';
+import { shallowRef, type ShallowRef } from 'vue';
 import { setActivePinia } from 'pinia';
 import { createTestingPinia } from '@pinia/testing';
 import { jsonParse } from 'n8n-workflow';
@@ -7,6 +7,7 @@ import { usePostMessageHandler } from './usePostMessageHandler';
 import { useWorkflowsStore } from '@/app/stores/workflows.store';
 import { useUIStore } from '@/app/stores/ui.store';
 import type { WorkflowState } from '@/app/composables/useWorkflowState';
+import type { WorkflowDocumentStore } from '@/app/stores/workflowDocument.store';
 import type { IExecutionResponse } from '@/features/execution/executions/executions.types';
 
 const mockImportWorkflowExact = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
@@ -110,6 +111,7 @@ function dispatchPostMessage(payload: Record<string, unknown>) {
 
 describe('usePostMessageHandler', () => {
 	let workflowState: WorkflowState;
+	let currentWorkflowDocumentStore: ShallowRef<WorkflowDocumentStore | null>;
 
 	beforeEach(() => {
 		vi.clearAllMocks();
@@ -118,6 +120,7 @@ describe('usePostMessageHandler', () => {
 		mockRoute.name = 'workflow';
 		mockRoute.query = {};
 		workflowState = createMockWorkflowState();
+		currentWorkflowDocumentStore = shallowRef(null);
 	});
 
 	afterEach(() => {
@@ -127,11 +130,7 @@ describe('usePostMessageHandler', () => {
 	describe('setup and cleanup', () => {
 		it('should add message event listener on setup', () => {
 			const addEventListenerSpy = vi.spyOn(window, 'addEventListener');
-			const { setup } = usePostMessageHandler({
-				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
-			});
+			const { setup } = usePostMessageHandler({ workflowState, currentWorkflowDocumentStore });
 
 			setup();
 
@@ -142,8 +141,7 @@ describe('usePostMessageHandler', () => {
 			const removeEventListenerSpy = vi.spyOn(window, 'removeEventListener');
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 
 			setup();
@@ -156,8 +154,7 @@ describe('usePostMessageHandler', () => {
 			const postMessageSpy = vi.spyOn(window.parent, 'postMessage');
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 
 			setup();
@@ -174,8 +171,7 @@ describe('usePostMessageHandler', () => {
 			const postMessageSpy = vi.spyOn(window.parent, 'postMessage');
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 
 			setup();
@@ -195,8 +191,7 @@ describe('usePostMessageHandler', () => {
 		it('should call importWorkflowExact when openWorkflow message is received', async () => {
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 			setup();
 
@@ -219,8 +214,7 @@ describe('usePostMessageHandler', () => {
 			const uiStore = useUIStore();
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 			setup();
 
@@ -251,8 +245,7 @@ describe('usePostMessageHandler', () => {
 			uiStore.setNotificationsSuppressed(true, { allowErrors: true });
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 			setup();
 
@@ -283,8 +276,7 @@ describe('usePostMessageHandler', () => {
 			uiStore.setNotificationsSuppressed(true, { allowErrors: true });
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 			setup();
 
@@ -312,8 +304,7 @@ describe('usePostMessageHandler', () => {
 
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 			setup();
 
@@ -338,8 +329,7 @@ describe('usePostMessageHandler', () => {
 
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 			setup();
 
@@ -361,8 +351,7 @@ describe('usePostMessageHandler', () => {
 		it('should emit tidyUp event when tidyUp is true', async () => {
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 			setup();
 
@@ -395,8 +384,7 @@ describe('usePostMessageHandler', () => {
 
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 			setup();
 
@@ -429,11 +417,9 @@ describe('usePostMessageHandler', () => {
 				};
 			});
 
-			const storeRef = shallowRef(null);
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: storeRef,
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 			setup();
 
@@ -450,7 +436,7 @@ describe('usePostMessageHandler', () => {
 				expect(mockFetchAllCredentialsForWorkflow).toHaveBeenCalled();
 			});
 
-			expect(storeRef.value).not.toBeNull();
+			expect(currentWorkflowDocumentStore.value).not.toBeNull();
 
 			cleanup();
 		});
@@ -464,8 +450,7 @@ describe('usePostMessageHandler', () => {
 
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 			setup();
 
@@ -494,8 +479,7 @@ describe('usePostMessageHandler', () => {
 
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 			setup();
 
@@ -522,8 +506,7 @@ describe('usePostMessageHandler', () => {
 			const uiStore = useUIStore();
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 			setup();
 
@@ -568,8 +551,7 @@ describe('usePostMessageHandler', () => {
 
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 			setup();
 
@@ -595,7 +577,9 @@ describe('usePostMessageHandler', () => {
 	describe('openExecutionPreview command', () => {
 		it('should call importWorkflowExact and set execution data', async () => {
 			const mockSetPinData = vi.fn();
-			const storeRef = shallowRef({ setPinData: mockSetPinData } as never);
+			currentWorkflowDocumentStore = shallowRef({
+				setPinData: mockSetPinData,
+			} as never);
 			const mockExecutionData = {
 				workflowData: { id: 'w1' },
 			} as unknown as IExecutionResponse;
@@ -603,8 +587,7 @@ describe('usePostMessageHandler', () => {
 
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: storeRef,
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 			setup();
 
@@ -640,12 +623,13 @@ describe('usePostMessageHandler', () => {
 			});
 
 			const mockSetPinData = vi.fn();
-			const storeRef = shallowRef({ setPinData: mockSetPinData } as never);
+			currentWorkflowDocumentStore = shallowRef({
+				setPinData: mockSetPinData,
+			} as never);
 
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: storeRef,
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 			setup();
 
@@ -680,8 +664,7 @@ describe('usePostMessageHandler', () => {
 		it('should throw if workflow has no nodes', async () => {
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 			setup();
 
@@ -708,8 +691,7 @@ describe('usePostMessageHandler', () => {
 			const uiStore = useUIStore();
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 			setup();
 
@@ -750,8 +732,7 @@ describe('usePostMessageHandler', () => {
 		it('should emit fitView on canvasEventBus when fitView message is received', async () => {
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 			setup();
 
@@ -769,8 +750,7 @@ describe('usePostMessageHandler', () => {
 		it('should ignore non-string messages', async () => {
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 			setup();
 
@@ -787,8 +767,7 @@ describe('usePostMessageHandler', () => {
 		it('should ignore messages without "command" in data', async () => {
 			const { setup, cleanup } = usePostMessageHandler({
 				workflowState,
-				currentWorkflowDocumentStore: shallowRef(null),
-				currentNDVStore: shallowRef(null),
+				currentWorkflowDocumentStore,
 			});
 			setup();
 

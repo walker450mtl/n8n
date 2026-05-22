@@ -171,7 +171,6 @@ async function setupStore() {
 	const workflowsStore = useWorkflowsStore();
 	const nodeTypesStore = useNodeTypesStore();
 	const settingsStore = useSettingsStore();
-	const ndvStore = useNDVStore();
 	settingsStore.setSettings(defaultSettings);
 
 	nodeTypesStore.setNodeTypes([
@@ -204,6 +203,7 @@ async function setupStore() {
 	workflowsStore.setWorkflowId(workflow.id);
 	const workflowDocumentStore = useWorkflowDocumentStore(createWorkflowDocumentId(workflow.id));
 	workflowDocumentStore.hydrate(workflow);
+	const ndvStore = useNDVStore(createWorkflowDocumentId(workflow.id));
 	ndvStore.setActiveNodeName('Test Node Name', 'other');
 
 	return pinia;
@@ -584,7 +584,8 @@ describe('VirtualSchema.vue', () => {
 	});
 
 	it('should show connections', async () => {
-		const ndvStore = useNDVStore();
+		const workflowsStore = useWorkflowsStore();
+		const ndvStore = useNDVStore(createWorkflowDocumentId(workflowsStore.workflowId));
 		vi.spyOn(ndvStore, 'ndvNodeInputNumber', 'get').mockReturnValue({
 			[defaultNodes[0].name]: [0],
 			[defaultNodes[1].name]: [0, 1, 2],
@@ -602,7 +603,8 @@ describe('VirtualSchema.vue', () => {
 
 	describe('telemetry', () => {
 		function dragDropPill(pill: HTMLElement) {
-			const ndvStore = useNDVStore();
+			const workflowsStore = useWorkflowsStore();
+			const ndvStore = useNDVStore(createWorkflowDocumentId(workflowsStore.workflowId));
 			const reset = vi.spyOn(ndvStore, 'resetMappingTelemetry');
 			fireEvent(
 				pill,

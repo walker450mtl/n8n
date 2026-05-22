@@ -48,11 +48,13 @@ const setupStore = (nodes: Array<ReturnType<typeof createTestNode>>) => {
 	);
 
 	const workflowDocumentStoreRef = shallowRef(workflowDocumentStore);
+	const ndvStore = useNDVStore(createWorkflowDocumentId(workflow.id));
 
 	return {
 		pinia,
 		workflow,
 		workflowDocumentStoreRef,
+		ndvStore,
 	};
 };
 
@@ -60,6 +62,7 @@ describe('NodeDetailsViewV2', () => {
 	let pinia: ReturnType<typeof createTestingPinia>;
 	let workflowId: string;
 	let workflowDocumentStoreRef: ReturnType<typeof setupStore>['workflowDocumentStoreRef'];
+	let ndvStore: ReturnType<typeof setupStore>['ndvStore'];
 	const manualTriggerNode = createTestNode({
 		name: 'Manual Trigger',
 		type: MANUAL_TRIGGER_NODE_TYPE,
@@ -70,7 +73,6 @@ describe('NodeDetailsViewV2', () => {
 	const renderComponent = (props: { readOnly?: boolean; activeNodeName?: string | null } = {}) => {
 		const { activeNodeName = null, ...componentProps } = props;
 
-		const ndvStore = useNDVStore();
 		if (activeNodeName) {
 			ndvStore.setActiveNodeName(activeNodeName, 'other');
 		} else {
@@ -121,6 +123,7 @@ describe('NodeDetailsViewV2', () => {
 			pinia = store.pinia;
 			workflowId = store.workflow.id;
 			workflowDocumentStoreRef = store.workflowDocumentStoreRef;
+			ndvStore = store.ndvStore;
 		});
 
 		test('should not render when no node is active', () => {
@@ -165,6 +168,7 @@ describe('NodeDetailsViewV2', () => {
 			pinia = store.pinia;
 			workflowId = store.workflow.id;
 			workflowDocumentStoreRef = store.workflowDocumentStoreRef;
+			ndvStore = store.ndvStore;
 		});
 
 		test('should register keydown listener on mount', async () => {
@@ -199,6 +203,7 @@ describe('NodeDetailsViewV2', () => {
 			pinia = store.pinia;
 			workflowId = store.workflow.id;
 			workflowDocumentStoreRef = store.workflowDocumentStoreRef;
+			ndvStore = store.ndvStore;
 		});
 
 		test('should open dialog on mount', async () => {
@@ -220,7 +225,6 @@ describe('NodeDetailsViewV2', () => {
 			expect(queryByTestId('ndv')).not.toBeInTheDocument();
 
 			// Activate a node
-			const ndvStore = useNDVStore();
 			ndvStore.setActiveNodeName('Set', 'other');
 
 			// NDV should appear
@@ -236,6 +240,7 @@ describe('NodeDetailsViewV2', () => {
 			pinia = store.pinia;
 			workflowId = store.workflow.id;
 			workflowDocumentStoreRef = store.workflowDocumentStoreRef;
+			ndvStore = store.ndvStore;
 		});
 
 		test('should close NDV when close button is clicked', async () => {
@@ -247,7 +252,6 @@ describe('NodeDetailsViewV2', () => {
 			const closeButton = getByTestId('ndv-close-button');
 			await user.click(closeButton);
 
-			const ndvStore = useNDVStore();
 			await waitFor(() => {
 				expect(ndvStore.activeNodeName).toBeNull();
 			});
@@ -262,7 +266,6 @@ describe('NodeDetailsViewV2', () => {
 			const backdrop = getByTestId('ndv-backdrop');
 			await user.click(backdrop);
 
-			const ndvStore = useNDVStore();
 			await waitFor(() => {
 				expect(ndvStore.activeNodeName).toBeNull();
 			});
