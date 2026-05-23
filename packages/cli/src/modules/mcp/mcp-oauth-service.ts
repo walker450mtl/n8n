@@ -3,6 +3,7 @@ import type {
 	AuthorizationParams,
 	OAuthServerProvider,
 } from '@modelcontextprotocol/sdk/server/auth/provider';
+import { OAuthError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types';
 import type {
 	OAuthClientInformationFull,
@@ -14,6 +15,7 @@ import { GlobalConfig } from '@n8n/config';
 import { Service } from '@n8n/di';
 import type { Response } from 'express';
 
+import { UrlService } from '@/services/url.service';
 import { OAuthClient } from './database/entities/oauth-client.entity';
 import { OAuthClientRepository } from './database/repositories/oauth-client.repository';
 import { UserConsentRepository } from './database/repositories/oauth-user-consent.repository';
@@ -39,6 +41,7 @@ export class McpOAuthService implements OAuthServerProvider {
 	constructor(
 		private readonly logger: Logger,
 		private readonly globalConfig: GlobalConfig,
+		private readonly urlService: UrlService,
 		private readonly oauthSessionService: OAuthSessionService,
 		private readonly oauthClientRepository: OAuthClientRepository,
 		private readonly tokenService: McpOAuthTokenService,
@@ -163,15 +166,34 @@ export class McpOAuthService implements OAuthServerProvider {
 		this.logger.debug('Starting OAuth authorization', { clientId: client.client_id });
 
 		try {
+			const resource = this.resolveAndValidateResourceIndicator(
+				this.getResourceIndicatorFromAuthorizationParams(params),
+			);
+
 			this.oauthSessionService.createSession(res, {
 				clientId: client.client_id,
 				redirectUri: params.redirectUri,
 				codeChallenge: params.codeChallenge,
 				state: params.state ?? null,
+				resource,
 			});
 
 			res.redirect('/oauth/consent');
 		} catch (error) {
+			if (error instanceof InvalidResourceIndicatorError) {
+				this.logger.warn('Rejecting OAuth authorization request with invalid resource', {
+					clientId: client.client_id,
+					resource: error.resource,
+					expectedResource: error.expectedResource,
+				});
+				this.oauthSessionService.clearSession(res);
+				res.status(400).json({
+					error: 'invalid_target',
+					error_description: 'Invalid resource indicator',
+				});
+				return;
+			}
+
 			this.logger.error('Error in authorize method', { error, clientId: client.client_id });
 			this.oauthSessionService.clearSession(res);
 			res.status(500).json({ error: 'server_error', error_description: 'Internal server error' });
@@ -188,21 +210,61 @@ export class McpOAuthService implements OAuthServerProvider {
 		);
 	}
 
+	/**
+	 * Exchanges authorization code for an access token and refresh token.
+	 * Includes support for dynamic resource indicators per RFC 8707.
+	 *
+	 * @see exchangeRefreshToken For token refresh flows.
+	 */
 	async exchangeAuthorizationCode(
 		client: OAuthClientInformationFull,
 		authorizationCode: string,
 		_codeVerifier?: string,
 		redirectUri?: string,
+		resource?: URL,
 	): Promise<OAuthTokens> {
-		const authRecord = await this.authorizationCodeService.validateAndConsumeAuthorizationCode(
+		const authRecord = await this.authorizationCodeService.findAuthorizationCode(
 			authorizationCode,
 			client.client_id,
 			redirectUri,
 		);
 
+		if (!authRecord) {
+			throw new OAuthError('invalid_grant', 'Invalid authorization code');
+		}
+
+		// Convert URL to string if provided
+		const resourceStr = resource?.toString();
+		const tokenResource = this.resolveAndValidateResourceIndicator(resourceStr);
+
+		// Resource reconciliation per RFC 8707:
+		//
+		// We reconcile the requested token resource with the resource bound to the authorization code:
+		// - If both are specified: they must match exactly, otherwise we reject the exchange.
+		// - If only the token request specifies a resource: we use it (client override).
+		// - If only the authorization code contains a resource: we fall back to it.
+		// - If neither is specified: we default to the legacy 'mcp-server-api' audience.
+		//
+		// This reconciliation is critical to prevent token substitution attacks, where an attacker
+		// attempts to exchange an authorization code issued for resource A to obtain a token for resource B.
+		let finalResource: string | undefined;
+		const codeResource = authRecord.resource ?? undefined;
+
+		if (tokenResource && codeResource) {
+			if (tokenResource !== codeResource) {
+				throw new InvalidResourceIndicatorError(tokenResource, codeResource);
+			}
+			finalResource = tokenResource;
+		} else {
+			finalResource = tokenResource ?? codeResource;
+		}
+
+		await this.authorizationCodeService.markAuthorizationCodeAsUsed(authorizationCode);
+
 		const { accessToken, refreshToken } = this.tokenService.generateTokenPair(
 			authRecord.userId,
 			client.client_id,
+			finalResource,
 		);
 
 		await this.tokenService.saveTokenPair(
@@ -212,11 +274,6 @@ export class McpOAuthService implements OAuthServerProvider {
 			authRecord.userId,
 		);
 
-		this.logger.info('Authorization code exchanged for tokens', {
-			clientId: client.client_id,
-			userId: authRecord.userId,
-		});
-
 		return {
 			access_token: accessToken,
 			token_type: 'Bearer',
@@ -225,16 +282,113 @@ export class McpOAuthService implements OAuthServerProvider {
 		};
 	}
 
+	/**
+	 * For refresh-token exchange, `resourceFromRequest` takes precedence over `scopesOrResource`.
+	 *
+	 * `scopesOrResource` may be:
+	 * - `string[]`: scopes (intentionally treated as no resource, resulting in `undefined`)
+	 * - `string` or `URL`: resource indicator
+	 *
+	 * This follows OAuth 2.1 refresh-token behavior, where scopes are not used for token refresh.
+	 * The selected resource is normalized and validated via `resolveAndValidateResourceIndicator()`.
+	 *
+	 * @see exchangeAuthorizationCode For initial authorization code exchange.
+	 */
 	async exchangeRefreshToken(
 		client: OAuthClientInformationFull,
 		refreshToken: string,
-		_scopes?: string[],
+		scopesOrResource?: string[] | string | URL,
+		resourceFromRequest?: string | URL,
 	): Promise<OAuthTokens> {
-		return await this.tokenService.validateAndRotateRefreshToken(refreshToken, client.client_id);
+		const rawResource = resourceFromRequest ?? scopesOrResource;
+		const resource =
+			typeof rawResource === 'string'
+				? rawResource
+				: rawResource instanceof URL
+					? rawResource.toString()
+					: undefined;
+
+		return await this.tokenService.validateAndRotateRefreshToken(
+			refreshToken,
+			client.client_id,
+			this.resolveAndValidateResourceIndicator(resource),
+		);
 	}
 
 	async verifyAccessToken(token: string): Promise<AuthInfo> {
 		return await this.tokenService.verifyAccessToken(token);
+	}
+
+	private getCanonicalMcpResourceUrl(): string {
+		const baseUrl = this.urlService.getInstanceBaseUrl().replace(/\/$/, '');
+		return `${baseUrl}/mcp-server/http`;
+	}
+
+	/**
+	 * Safely retrieves the RFC 8707 resource indicator from the authorization parameters.
+	 *
+	 * Since the MCP SDK's AuthorizationParams type might not explicitly declare 'resource'
+	 * in its TypeScript interface (having been introduced in a later revision of the spec),
+	 * we use Reflect to safely check and probe for it. This allows us to access the field
+	 * dynamically without relying on type assertions or introducing prototype pollution risks.
+	 *
+	 * Returns undefined if the 'resource' parameter is missing, null, or undefined.
+	 * Throws InvalidResourceIndicatorError if a resource is present but is not a string or URL.
+	 *
+	 * @see https://datatracker.ietf.org/doc/html/rfc8707
+	 * @see https://spec.modelcontextprotocol.io/specification/2025-03-26/basic/authorization/
+	 */
+	private getResourceIndicatorFromAuthorizationParams(
+		params: AuthorizationParams,
+	): string | undefined {
+		const hasResource = Reflect.has(params, 'resource');
+		if (!hasResource) {
+			return undefined;
+		}
+
+		const resource = Reflect.get(params, 'resource');
+
+		if (resource === null || resource === undefined) {
+			return undefined;
+		}
+
+		if (typeof resource === 'string') {
+			return resource;
+		}
+
+		if (resource instanceof URL) {
+			return resource.toString();
+		}
+
+		throw new InvalidResourceIndicatorError(String(resource), this.getCanonicalMcpResourceUrl());
+	}
+
+	/**
+	 * Normalizes and validates the provided resource indicator against n8n's canonical MCP URL.
+	 *
+	 * Normalization: We strip any trailing slashes from the resource URL (although RFC 8707
+	 * doesn't mandate trailing slash normalization, n8n does to ensure consistent matching).
+	 *
+	 * SECURITY: An exact string match is strictly required per RFC 8707 §2.1. We explicitly do
+	 * NOT use prefix or wildcard matching, as that would expose the server to path extension
+	 * or traversal attacks:
+	 *   - e.g. "https://attacker.com/mcp-server/http" (malicious host attempt)
+	 *   - e.g. "https://host/mcp-server/http/../admin" (path traversal attempt)
+	 *
+	 * @throws InvalidResourceIndicatorError if the normalized resource does not match the canonical URL.
+	 */
+	private resolveAndValidateResourceIndicator(resource: string | undefined): string | undefined {
+		if (resource === undefined) {
+			return undefined;
+		}
+
+		const canonicalResource = this.getCanonicalMcpResourceUrl();
+		const normalizedResource = resource.replace(/\/$/, '');
+		if (normalizedResource !== canonicalResource) {
+			throw new InvalidResourceIndicatorError(resource, canonicalResource);
+		}
+
+		return normalizedResource;
 	}
 
 	async revokeToken(
@@ -306,5 +460,23 @@ export class McpOAuthService implements OAuthServerProvider {
 			clientId,
 			clientName: client.name,
 		});
+	}
+}
+
+/**
+ * OAuth 2.0 error thrown when a requested resource indicator is invalid per RFC 8707 §3.2.
+ *
+ * We explicitly return the standard 'invalid_target' registered OAuth error code here.
+ * Do not change this to 'invalid_resource'—that string is not recognized under the
+ * official OAuth/RFC spec and will cause compliant MCP clients to fail their negotiation.
+ *
+ * @see https://datatracker.ietf.org/doc/html/rfc8707#section-3.2
+ */
+class InvalidResourceIndicatorError extends OAuthError {
+	constructor(
+		readonly resource: string,
+		readonly expectedResource: string,
+	) {
+		super('invalid_target', 'Invalid resource indicator');
 	}
 }

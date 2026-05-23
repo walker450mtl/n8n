@@ -24,6 +24,13 @@ import { UrlService } from '@/services/url.service';
  */
 @Service()
 export class McpOAuthTokenService {
+	/**
+	 * Legacy fallback audience used before n8n adopted RFC 8707 resource indicators.
+	 *
+	 * Note: Avoid modifying this string. Active client sessions that were established
+	 * before the migration rely on this exact audience value. Changing it will immediately
+	 * invalidate those tokens and force users to re-authenticate.
+	 */
 	private readonly LEGACY_MCP_AUDIENCE = 'mcp-server-api';
 	private readonly MCP_RESOURCE_PATH = '/mcp-server/http';
 	private readonly ACCESS_TOKEN_EXPIRY_SECONDS = 1 * Time.hours.toSeconds;
@@ -42,10 +49,6 @@ export class McpOAuthTokenService {
 		return `${this.urlService.getInstanceBaseUrl()}${this.MCP_RESOURCE_PATH}`;
 	}
 
-	private getAcceptedAudiences(): [string, ...string[]] {
-		return [this.LEGACY_MCP_AUDIENCE, this.getResourceUrl()];
-	}
-
 	getAccessTokenExpirySeconds(): number {
 		return this.ACCESS_TOKEN_EXPIRY_SECONDS;
 	}
@@ -53,10 +56,13 @@ export class McpOAuthTokenService {
 	generateTokenPair(
 		userId: string,
 		clientId: string,
+		resource?: string,
 	): { accessToken: string; refreshToken: string } {
+		const audience = resource ?? this.getResourceUrl();
+
 		const accessToken = this.jwtService.sign({
 			sub: userId,
-			aud: this.getResourceUrl(),
+			aud: audience,
 			client_id: clientId,
 			jti: randomUUID(),
 			iat: Math.floor(Date.now() / 1000),
@@ -96,6 +102,7 @@ export class McpOAuthTokenService {
 	async validateAndRotateRefreshToken(
 		refreshToken: string,
 		clientId: string,
+		resource?: string,
 	): Promise<OAuthTokens> {
 		return await withTransaction(this.refreshTokenRepository.manager, undefined, async (trx) => {
 			const now = Date.now();
@@ -125,6 +132,7 @@ export class McpOAuthTokenService {
 			const { accessToken, refreshToken: newRefreshToken } = this.generateTokenPair(
 				refreshTokenRecord.userId,
 				clientId,
+				resource,
 			);
 
 			await trx.insert(AccessToken, {
@@ -154,12 +162,19 @@ export class McpOAuthTokenService {
 		});
 	}
 
-	async verifyAccessToken(token: string): Promise<AuthInfo> {
-		let decoded;
+	async verifyAccessToken(token: string, expectedAudience?: string): Promise<AuthInfo> {
+		let decoded: unknown;
 
 		try {
-			decoded = this.jwtService.verify(token, { audience: this.getAcceptedAudiences() });
+			const allowedAudiences = this.getAllowedAudiences(expectedAudience);
+			decoded = this.verifyJwtWithAllowedAudiences(token, allowedAudiences);
 		} catch (error) {
+			throw new JWTVerificationError();
+		}
+
+		const clientId = this.getStringClaim(decoded, 'client_id');
+		const userId = this.getStringClaim(decoded, 'sub');
+		if (!clientId || !userId) {
 			throw new JWTVerificationError();
 		}
 
@@ -173,19 +188,22 @@ export class McpOAuthTokenService {
 
 		return {
 			token,
-			clientId: decoded.client_id,
+			clientId,
 			scopes: [],
 			extra: {
-				userId: decoded.sub,
+				userId,
 			},
 		};
 	}
 
-	async verifyOAuthAccessToken(token: string): Promise<UserWithContext> {
+	async verifyOAuthAccessToken(token: string, expectedAudience?: string): Promise<UserWithContext> {
 		try {
-			const authInfo = await this.verifyAccessToken(token);
+			const authInfo = await this.verifyAccessToken(token, expectedAudience);
 
-			const userId = authInfo.extra?.userId as string;
+			const userId =
+				authInfo.extra && typeof authInfo.extra === 'object'
+					? this.getStringClaim(authInfo.extra, 'userId')
+					: null;
 			if (!userId) {
 				return { user: null, context: { reason: 'user_id_not_in_auth_info', auth_type: 'oauth' } };
 			}
@@ -247,5 +265,58 @@ export class McpOAuthTokenService {
 		}
 
 		return revoked;
+	}
+
+	private getAllowedAudiences(expectedAudience?: string): string[] {
+		if (expectedAudience && expectedAudience !== this.getResourceUrl()) {
+			return [expectedAudience, this.getResourceUrl(), this.LEGACY_MCP_AUDIENCE];
+		}
+		return [this.getResourceUrl(), this.LEGACY_MCP_AUDIENCE];
+	}
+
+	/**
+	 * Verifies the JWT token against the list of allowed audiences.
+	 *
+	 * BACKWARD COMPATIBILITY: We accept both the canonical resource URL and the legacy
+	 * 'mcp-server-api' audience during this transition period.
+	 *
+	 * TODO: Remove the fallback loop once all legacy tokens in the wild expire
+	 * (based on refresh token lifespan). Legacy tokens minted prior to n8n v2.19
+	 * had a hardcoded 'mcp-server-api' audience.
+	 */
+	private verifyJwtWithAllowedAudiences(token: string, audiences: string[]): unknown {
+		if (audiences.length === 0) {
+			throw new Error('At least one audience is required');
+		}
+
+		try {
+			return this.jwtService.verify(token, {
+				audience: audiences as [string, ...string[]],
+			});
+		} catch (error) {
+			// Fallback: try each audience individually.
+			// This handles legacy tokens signed with a single-string audience
+			// (e.g. 'mcp-server-api') that were issued before resource indicators
+			// were introduced, where the array check above may reject them on some
+			// jsonwebtoken builds.
+			for (const audience of audiences) {
+				try {
+					return this.jwtService.verify(token, { audience });
+				} catch {
+					continue;
+				}
+			}
+
+			throw error;
+		}
+	}
+
+	private getStringClaim(payload: unknown, claim: string): string | null {
+		if (!payload || typeof payload !== 'object') {
+			return null;
+		}
+
+		const claimValue = Reflect.get(payload, claim);
+		return typeof claimValue === 'string' ? claimValue : null;
 	}
 }

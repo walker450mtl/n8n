@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 
 import type { AuthorizationCode } from './database/entities/oauth-authorization-code.entity';
 import { AuthorizationCodeRepository } from './database/repositories/oauth-authorization-code.repository';
+import { OAuthError } from '@modelcontextprotocol/sdk/server/auth/errors';
 
 /**
  * Handles OAuth 2.1 authorization code lifecycle for MCP server
@@ -25,6 +26,7 @@ export class McpOAuthAuthorizationCodeService {
 		redirectUri: string,
 		codeChallenge: string,
 		state: string | null,
+		resource?: string,
 	): Promise<string> {
 		const code = randomBytes(32).toString('hex');
 
@@ -36,6 +38,7 @@ export class McpOAuthAuthorizationCodeService {
 			codeChallenge,
 			codeChallengeMethod: 'S256',
 			state,
+			resource: resource ?? null,
 			expiresAt: Date.now() + this.AUTHORIZATION_CODE_EXPIRY_MS,
 			used: false,
 		});
@@ -59,20 +62,49 @@ export class McpOAuthAuthorizationCodeService {
 		});
 
 		if (!authRecord) {
-			throw new Error('Invalid authorization code');
+			throw new OAuthError('invalid_grant', 'Invalid authorization code');
 		}
 
 		if (authRecord.expiresAt < Date.now()) {
 			await this.authorizationCodeRepository.remove(authRecord);
-			throw new Error('Authorization code expired');
+			throw new OAuthError('invalid_grant', 'Authorization code expired');
 		}
 
 		return authRecord;
 	}
 
 	/**
+	 * Finds a non-expired, unused authorization code for validation.
+	 *
+	 * @see markAuthorizationCodeAsUsed For consuming the code atomically once validated.
+	 */
+	async findAuthorizationCode(
+		code: string,
+		clientId: string,
+		redirectUri?: string,
+	): Promise<AuthorizationCode | null> {
+		const authCode = await this.authorizationCodeRepository.findOne({
+			where: {
+				code,
+				clientId,
+				used: false,
+			},
+		});
+
+		if (!authCode) return null;
+		if (authCode.expiresAt < Date.now()) {
+			await this.authorizationCodeRepository.remove(authCode);
+			return null;
+		}
+		if (redirectUri && authCode.redirectUri !== redirectUri) return null;
+
+		return authCode;
+	}
+
+	/**
 	 * Validate and consume authorization code
 	 * Returns the auth record if valid, throws if invalid/expired/used
+	 * @deprecated Use findAuthorizationCode + markAuthorizationCodeAsUsed instead
 	 */
 	async validateAndConsumeAuthorizationCode(
 		authorizationCode: string,
@@ -92,11 +124,35 @@ export class McpOAuthAuthorizationCodeService {
 
 		const numAffected = result.affected ?? 0;
 		if (numAffected < 1) {
-			throw new Error('Authorization code already used');
+			throw new OAuthError('invalid_grant', 'Authorization code already used');
 		}
 
 		authRecord.used = true;
 		return authRecord;
+	}
+
+	/**
+	 * Atomically marks an authorization code as consumed.
+	 *
+	 * SECURITY: This method uses a single `UPDATE ... WHERE used = false` database query
+	 * (rather than a read-then-write pattern) to prevent race conditions during concurrent
+	 * token exchanges. If two simultaneous token requests are made with the same code,
+	 * exactly one query will affect a row and succeed; the other will affect 0 rows
+	 * and fail with an 'invalid_grant' OAuth error.
+	 *
+	 * @see findAuthorizationCode For validating the authorization code before consumption.
+	 */
+	async markAuthorizationCodeAsUsed(authorizationCode: string): Promise<void> {
+		// Atomic: UPDATE sets used=true only if used=false; checks affected rows.
+		const result = await this.authorizationCodeRepository.update(
+			{ code: authorizationCode, used: false },
+			{ used: true },
+		);
+
+		const numAffected = result.affected ?? 0;
+		if (numAffected < 1) {
+			throw new OAuthError('invalid_grant', 'Authorization code already used');
+		}
 	}
 
 	/**
