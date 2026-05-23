@@ -5,6 +5,7 @@ import type {
 	BuiltMemory,
 	BuiltTool,
 	CheckpointStore,
+	RuntimeSkillSource,
 	Telemetry,
 	Workspace,
 } from '@n8n/agents';
@@ -40,6 +41,7 @@ import type {
 	WorkflowLoopAction,
 	WorkflowLoopState,
 } from './workflow-loop/workflow-loop-state';
+import type { FilesystemMutationGuardSetter } from './workspace/guarded-filesystem';
 
 // ── Data shapes ──────────────────────────────────────────────────────────────
 
@@ -671,12 +673,9 @@ export interface TaskStorage {
 
 // ── Planned task graphs ─────────────────────────────────────────────────────
 
-export type PlannedTaskKind =
-	| 'delegate'
-	| 'build-workflow'
-	| 'manage-data-tables'
-	| 'research'
-	| 'checkpoint';
+export const PLANNED_TASK_KINDS = ['delegate', 'build-workflow', 'research', 'checkpoint'] as const;
+export const STORED_PLANNED_TASK_KINDS = PLANNED_TASK_KINDS;
+export type PlannedTaskKind = (typeof STORED_PLANNED_TASK_KINDS)[number];
 
 export interface PlannedTask {
 	id: string;
@@ -1056,6 +1055,11 @@ export interface OrchestrationContext {
 	localMcpServer?: LocalMcpServer;
 	/** MCP tools loaded from external servers — available for delegation to sub-agents */
 	mcpTools?: InstanceAiToolRegistry;
+	/**
+	 * Runtime-loadable skills available to the agent. Workspace-backed agents may
+	 * replace this with a workspace-materialized source before attaching it.
+	 */
+	runtimeSkills?: RuntimeSkillSource;
 	/** OAuth2 callback URL for the n8n instance (e.g. http://localhost:5678/rest/oauth2-credential/callback) */
 	oauth2CallbackUrl?: string;
 	/** Webhook base URL for the n8n instance (e.g. http://localhost:5678/webhook) — used to construct webhook URLs for created workflows */
@@ -1072,6 +1076,8 @@ export interface OrchestrationContext {
 	schedulePlannedTasks?: () => Promise<void>;
 	/** Shared runtime workspace for the current orchestration context. */
 	workspace?: Workspace;
+	/** Optional mutation guard for shared runtime workspace filesystems. */
+	setFilesystemMutationGuard?: FilesystemMutationGuardSetter;
 	/** Directories containing node type definition files (.ts) for materializing into sandbox */
 	nodeDefinitionDirs?: string[];
 	/** Native memory store — used to retrieve thread message history for sub-agents. */
