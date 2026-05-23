@@ -8,15 +8,20 @@ import { Logger } from '@n8n/backend-common';
 import type { User } from '@n8n/db';
 import { Service } from '@n8n/di';
 import {
+	BinaryDataService,
 	type EvalLlmMockHandler,
 	type EvalMockHttpResponse,
 	ExecutionLifecycleHooks,
 	WorkflowExecute,
+	synthesizeBinaryFixture,
 } from 'n8n-core';
 import {
+	type IBinaryData,
+	type IBinaryKeyData,
 	type IDataObject,
 	type IHttpRequestOptions,
 	type INode,
+	type INodeExecutionData,
 	type IPinData,
 	type IRun,
 	type IRunExecutionData,
@@ -41,10 +46,12 @@ import { generatePinData } from './pin-data-generator';
 
 import {
 	assertUnpinCompatibility,
+	detectBinaryDependencies,
 	generateMockHints,
 	identifyNodesForHints,
 	identifyNodesForPinData,
 	type MockHints,
+	type TriggerBinaryRequirement,
 } from './workflow-analysis';
 import { createLlmMockHandler } from './mock-handler';
 import { EvalMockedCredentialsHelper } from './eval-mocked-credentials-helper';
@@ -81,6 +88,7 @@ export class EvalExecutionService {
 		private readonly nodeTypes: NodeTypes,
 		private readonly logger: Logger,
 		private readonly postHogClient: PostHogClient,
+		private readonly binaryDataService: BinaryDataService,
 	) {}
 
 	async executeWithLlmMock(
@@ -289,7 +297,12 @@ export class EvalExecutionService {
 			additionalData.evalLlmMockHandler = this.createInterceptingHandler(mockHandler, nodeResults);
 			additionalData.hooks = new ExecutionLifecycleHooks('evaluation', executionId, workflowEntity);
 
-			const triggerPinData = this.buildTriggerPinData(startNode, hints.triggerContent);
+			const binaryRequirement = detectBinaryDependencies(workflowEntity);
+			const triggerPinData = this.buildTriggerPinData(
+				startNode,
+				hints.triggerContent,
+				binaryRequirement,
+			);
 			const pinData: IPinData = { ...triggerPinData, ...hints.bypassPinData };
 			const pinDataNodeNames = Object.keys(pinData);
 
@@ -321,7 +334,7 @@ export class EvalExecutionService {
 			}
 
 			const result = await this.runWorkflow(workflow, additionalData, executionData);
-			return this.buildResult(executionId, result, nodeResults, hints, credentialsHelper);
+			return await this.buildResult(executionId, result, nodeResults, hints, credentialsHelper);
 		} catch (error: unknown) {
 			const message = error instanceof Error ? error.message : String(error);
 			this.logger.error(`[EvalMock] Workflow execution failed: ${message}`);
@@ -420,9 +433,48 @@ export class EvalExecutionService {
 	 * Pin data provides the trigger's output — the node doesn't execute,
 	 * since trigger nodes receive external events that don't fire in eval mode.
 	 */
-	private buildTriggerPinData(startNode: INode, triggerContent: Record<string, unknown>): IPinData {
-		if (Object.keys(triggerContent).length === 0) return {};
-		return { [startNode.name]: [{ json: triggerContent as IDataObject }] };
+	private buildTriggerPinData(
+		startNode: INode,
+		triggerContent: Record<string, unknown>,
+		binaryRequirement?: TriggerBinaryRequirement,
+	): IPinData {
+		const classifyBinaryFileType = (contentType: string): IBinaryData['fileType'] => {
+			const lc = contentType.toLowerCase();
+			if (lc.startsWith('image/')) return 'image';
+			if (lc.startsWith('audio/')) return 'audio';
+			if (lc.startsWith('video/')) return 'video';
+			if (lc === 'application/pdf') return 'pdf';
+			if (lc.startsWith('text/html')) return 'html';
+			if (lc === 'application/json' || lc.startsWith('text/json')) return 'json';
+			if (lc.startsWith('text/')) return 'text';
+			return undefined;
+		};
+
+		if (Object.keys(triggerContent).length === 0 && !binaryRequirement) return {};
+
+		const item: INodeExecutionData = { json: triggerContent as IDataObject };
+
+		if (binaryRequirement) {
+			const bytes = synthesizeBinaryFixture(
+				binaryRequirement.contentType,
+				binaryRequirement.filename,
+			);
+			const extension = binaryRequirement.filename.includes('.')
+				? binaryRequirement.filename.slice(binaryRequirement.filename.lastIndexOf('.') + 1)
+				: 'bin';
+			const binary: IBinaryKeyData = {
+				[binaryRequirement.propertyName]: {
+					mimeType: binaryRequirement.contentType,
+					fileName: binaryRequirement.filename,
+					fileExtension: extension,
+					fileType: classifyBinaryFileType(binaryRequirement.contentType),
+					data: bytes.toString('base64'),
+				},
+			};
+			item.binary = binary;
+		}
+
+		return { [startNode.name]: [item] };
 	}
 
 	/**
@@ -502,13 +554,43 @@ export class EvalExecutionService {
 
 	// ── Result extraction ─────────────────────────────────────────────────
 
-	private buildResult(
+	/**
+	 * When binary data storage is filesystem/s3/db, `binary.<key>.data` is the
+	 * mode marker (e.g. `'filesystem-v2'`) and the actual bytes live behind
+	 * `binary.<key>.id`. Verifiers compare against the base64 payload, so read
+	 * the stored bytes back and inline them on a shallow copy.
+	 */
+	private async hydrateBinaryData(items: INodeExecutionData[]): Promise<INodeExecutionData[]> {
+		return await Promise.all(
+			items.map(async (item) => {
+				if (!item.binary) return item;
+				const hydratedBinary: IBinaryKeyData = {};
+				for (const [key, entry] of Object.entries(item.binary)) {
+					if (entry.id) {
+						try {
+							const buffer = await this.binaryDataService.getAsBuffer(entry);
+							hydratedBinary[key] = { ...entry, data: buffer.toString('base64') };
+							continue;
+						} catch (error) {
+							this.logger.warn(
+								`[EvalMock] Failed to hydrate binary "${key}" (${entry.id}): ${error instanceof Error ? error.message : String(error)}`,
+							);
+						}
+					}
+					hydratedBinary[key] = entry;
+				}
+				return { ...item, binary: hydratedBinary };
+			}),
+		);
+	}
+
+	private async buildResult(
 		executionId: string,
 		result: IRun,
 		nodeResults: Record<string, InstanceAiEvalNodeResult>,
 		hints: MockHints,
 		credentialsHelper: EvalMockedCredentialsHelper,
-	): InstanceAiEvalExecutionResult {
+	): Promise<InstanceAiEvalExecutionResult> {
 		const errors: string[] = [];
 
 		const runData = result.data?.resultData?.runData ?? {};
@@ -526,11 +608,13 @@ export class EvalExecutionService {
 			}
 			if (lastRun?.data?.main) {
 				// Capture output from all branches (Switch/IF nodes have multiple outputs)
-				const flattened = lastRun.data.main.flat().filter(Boolean);
+				const flattened = lastRun.data.main
+					.flat()
+					.filter((item): item is INodeExecutionData => item != null);
 				entry.outputCount = flattened.length;
 				const allOutputs = flattened.slice(0, MAX_OUTPUT_ITEMS_PER_NODE);
 				if (allOutputs.length > 0) {
-					entry.output = allOutputs;
+					entry.output = await this.hydrateBinaryData(allOutputs);
 				}
 			}
 			if (lastRun?.error) {
