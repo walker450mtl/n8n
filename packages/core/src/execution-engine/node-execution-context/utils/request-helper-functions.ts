@@ -799,6 +799,11 @@ async function refreshOrFetchToken(ctx: RefreshOAuth2TokenContext): Promise<Clie
 		`OAuth2 token for "${credentialsType}" used by node "${node.name}" expired. Revalidating.`,
 	);
 
+	const refreshResource = credentials.oauthTokenData?.resource;
+	if (typeof refreshResource === 'string' && refreshResource.length > 0) {
+		tokenRefreshOptions.resource = refreshResource;
+	}
+
 	let newToken;
 	if (credentials.grantType === 'clientCredentials') {
 		newToken = await token.client.credentials.getToken();

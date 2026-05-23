@@ -64,6 +64,13 @@ export const skipAuthOnOAuthCallback = shouldSkipAuthOnOAuthCallback();
 
 export { OauthVersion, type OAuth1CredentialData, type CreateCsrfStateData, type CsrfState };
 
+export class InvalidTargetError extends AuthError {
+	constructor(message: string) {
+		super(message, 'invalid_target');
+		this.name = 'InvalidTargetError';
+	}
+}
+
 @Service()
 export class OauthService {
 	constructor(
@@ -87,6 +94,87 @@ export class OauthService {
 			this.logger.error('Invalid OAuth URL', { url, error: e });
 			throw e;
 		}
+	}
+
+	/**
+	 * Normalizes a resource URL by removing trailing slashes.
+	 *
+	 * RFC 8707 treats the resource indicator as an opaque identifier, and in
+	 * theory servers could differentiate between https://example.com and
+	 * https://example.com/. In practice, MCP servers consistently treat them as
+	 * equivalent, and the n8n server‑side OAuth fix (PR #30558) already applies
+	 * the same normalization. We follow that precedent to avoid false mismatches
+	 * when users inadvertently add a trailing slash.
+	 *
+	 * If a real‑world server is discovered that requires exact preservation of
+	 * a trailing slash, this normalization should be revisited.
+	 *
+	 * For the reviewer, will be removed and made a general comment right after the review.
+	 */
+	private normalizeResourceUrl(url: string): string {
+		return url.trim().replace(/\/+$/, '');
+	}
+
+	private parseUrlOriginOrThrow(url: string, message: string): string {
+		try {
+			return new URL(url).origin;
+		} catch (error) {
+			this.logger.debug('Invalid OAuth URL format', { url, error });
+			throw new InvalidTargetError(message);
+		}
+	}
+
+	private validateResourceUrlOrThrow(resourceUrl: string): string {
+		const normalizedResourceUrl = this.normalizeResourceUrl(resourceUrl);
+
+		try {
+			this.validateOAuthUrlOrThrow(normalizedResourceUrl);
+			new URL(normalizedResourceUrl);
+		} catch (error) {
+			this.logger.debug('Invalid OAuth resource URL', { resourceUrl, error });
+			throw new InvalidTargetError('Invalid resource URL format.');
+		}
+
+		return normalizedResourceUrl;
+	}
+
+	private resolveResourceUrl(
+		suppliedResourceUrl: string | undefined,
+		discoveredResource: string | undefined,
+		serverUrl: string,
+	): string | undefined {
+		if (!suppliedResourceUrl) return discoveredResource;
+
+		if (discoveredResource && suppliedResourceUrl !== discoveredResource) {
+			this.logger.debug('OAuth resource URL does not match discovered resource', {
+				suppliedResourceUrl,
+				discoveredResource,
+			});
+			throw new InvalidTargetError(
+				"The provided resource URL does not match the server's advertised resource.",
+			);
+		}
+
+		if (!discoveredResource) {
+			const resourceOrigin = this.parseUrlOriginOrThrow(
+				suppliedResourceUrl,
+				'Invalid resource URL format.',
+			);
+			const serverOrigin = this.parseUrlOriginOrThrow(
+				serverUrl,
+				'Invalid OAuth server URL format.',
+			);
+
+			if (resourceOrigin !== serverOrigin) {
+				this.logger.debug('OAuth resource URL origin does not match server URL origin', {
+					resourceOrigin,
+					serverOrigin,
+				});
+				throw new InvalidTargetError('Resource URL origin must match the server URL origin.');
+			}
+		}
+
+		return suppliedResourceUrl;
 	}
 
 	getBaseUrl(oauthVersion: OauthVersion) {
@@ -441,29 +529,41 @@ export class OauthService {
 
 		const toUpdate: ICredentialDataDecryptedObject = {};
 
-		if (oauthCredentials.useDynamicClientRegistration && oauthCredentials.serverUrl) {
+		let authorizationServerUrl = oauthCredentials.serverUrl;
+		let discoveredResource: string | undefined;
+		let suppliedResourceUrl: string | undefined;
+		let resolvedResource: string | undefined;
+
+		if (oauthCredentials.serverUrl) {
 			// Validate serverUrl to prevent SSRF attacks before any HTTP requests
 			this.validateOAuthUrlOrThrow(oauthCredentials.serverUrl);
+		}
 
-			// Step 1: Discover Protected Resource Metadata (RFC 9728 / MCP)
-			// Try to discover the authorization server URL from protected resource metadata
-			let authorizationServerUrl: string;
+		if (oauthCredentials.resourceUrl) {
+			suppliedResourceUrl = this.validateResourceUrlOrThrow(oauthCredentials.resourceUrl);
+		}
 
+		if (oauthCredentials.serverUrl) {
 			try {
 				const protectedResourceMetadata = await this.discoverProtectedResourceMetadata(
 					oauthCredentials.serverUrl,
 				);
 
-				// Use first authorization server from the list
-				// MCP spec allows multiple; we use the first one
-				authorizationServerUrl = protectedResourceMetadata.authorization_servers[0];
+				discoveredResource = protectedResourceMetadata.resource;
 
-				// Validate authorization server URL to prevent SSRF attacks
-				this.validateOAuthUrlOrThrow(authorizationServerUrl);
+				if (oauthCredentials.useDynamicClientRegistration) {
+					// Use first authorization server from the list
+					// MCP spec allows multiple; we use the first one
+					authorizationServerUrl = protectedResourceMetadata.authorization_servers[0];
+
+					// Validate authorization server URL to prevent SSRF attacks
+					this.validateOAuthUrlOrThrow(authorizationServerUrl);
+				}
 
 				this.logger.debug('Protected resource discovery succeeded', {
 					resourceUrl: oauthCredentials.serverUrl,
-					authorizationServerUrl,
+					...(oauthCredentials.useDynamicClientRegistration ? { authorizationServerUrl } : {}),
+					discoveredResource,
 				});
 			} catch (error) {
 				// Re-throw security validation errors immediately (don't fall back)
@@ -474,17 +574,27 @@ export class OauthService {
 				// Fallback: If protected resource discovery fails,
 				// assume serverUrl IS the authorization server (backwards compatibility)
 				this.logger.debug(
-					'Protected resource discovery failed, assuming serverUrl is authorization server',
+					oauthCredentials.useDynamicClientRegistration
+						? 'Protected resource discovery failed, assuming serverUrl is authorization server'
+						: 'Protected resource discovery failed',
 					{
 						serverUrl: oauthCredentials.serverUrl,
 						error: (error as Error).message,
 					},
 				);
-				authorizationServerUrl = oauthCredentials.serverUrl;
 			}
 
+			resolvedResource = this.resolveResourceUrl(
+				suppliedResourceUrl,
+				discoveredResource,
+				oauthCredentials.serverUrl,
+			);
+		}
+
+		if (oauthCredentials.useDynamicClientRegistration && oauthCredentials.serverUrl) {
 			// Step 2: Discover Authorization Server Metadata (RFC 8414 / OpenID Connect)
-			const issuerUrl = new URL(authorizationServerUrl);
+			const dcrAuthorizationServerUrl = authorizationServerUrl ?? oauthCredentials.serverUrl;
+			const issuerUrl = new URL(dcrAuthorizationServerUrl);
 			const pathComponent = issuerUrl.pathname.replace(/\/$/, ''); // Remove trailing slash
 
 			// Build discovery URLs in priority order per MCP specification
@@ -499,7 +609,7 @@ export class OauthService {
 							// 2. OpenID Connect Discovery 1.0 (path insertion)
 							`${issuerUrl.origin}/.well-known/openid-configuration${pathComponent}`,
 							// 3. OpenID Connect Discovery 1.0 (path appending)
-							`${authorizationServerUrl}/.well-known/openid-configuration`,
+							`${dcrAuthorizationServerUrl}/.well-known/openid-configuration`,
 							// 4. RFC 8414 origin-only fallback (matches MCP TypeScript SDK behavior)
 							`${issuerUrl.origin}/.well-known/oauth-authorization-server`,
 						]
@@ -605,6 +715,14 @@ export class OauthService {
 				oauthCredentials.clientSecret = client_secret;
 				toUpdate.clientSecret = client_secret;
 			}
+		}
+
+		// RFC 8707: Resource resolution is shared between DCR and static credential paths.
+		// The resource parameter must be included in the authorize URL and token exchange
+		// regardless of whether dynamic client registration is used.
+		if (resolvedResource) {
+			oauthCredentials.resource = resolvedResource;
+			csrfData.resource = resolvedResource;
 		}
 
 		this.validateOAuthUrlOrThrow(oauthCredentials.authUrl ?? '');
@@ -740,6 +858,7 @@ export class OauthService {
 			redirectUri: `${this.getBaseUrl(OauthVersion.V2)}/callback`,
 			scopes: split(credential.scope ?? 'openid', ','),
 			scopesSeparator: credential.scope?.includes(',') ? ',' : ' ',
+			resource: credential.resource,
 			ignoreSSLIssues: credential.ignoreSSLIssues ?? false,
 		};
 
@@ -764,7 +883,7 @@ export class OauthService {
 	 */
 	private async discoverProtectedResourceMetadata(
 		resourceUrl: string,
-	): Promise<{ authorization_servers: string[] }> {
+	): Promise<{ authorization_servers: string[]; resource?: string }> {
 		// Validate input to prevent SSRF (defense-in-depth)
 		this.validateOAuthUrlOrThrow(resourceUrl);
 
@@ -799,7 +918,14 @@ export class OauthService {
 					Array.isArray(data.authorization_servers) &&
 					data.authorization_servers.length > 0
 				) {
-					return data as { authorization_servers: string[] };
+					const resource =
+						typeof data.resource === 'string'
+							? this.validateResourceUrlOrThrow(data.resource)
+							: undefined;
+					return {
+						authorization_servers: data.authorization_servers,
+						...(resource ? { resource } : {}),
+					};
 				}
 			} catch (error) {
 				// Continue to next URL
