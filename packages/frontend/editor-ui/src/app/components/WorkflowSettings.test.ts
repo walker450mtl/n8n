@@ -91,8 +91,21 @@ const createComponent = createComponentRenderer(WorkflowSettingsVue, {
 			// during mouse path traversal, toggling executionTimeout and breaking save.
 			ElSwitch: {
 				props: ['modelValue', 'disabled'],
+				emits: ['update:modelValue'],
 				template:
-					'<span :data-test-id="$attrs[\'data-test-id\']" :aria-checked="!!modelValue" role="switch" />',
+					'<button type="button" :data-test-id="$attrs[\'data-test-id\']" :aria-checked="!!modelValue" role="switch" :disabled="disabled" @click="$emit(\'update:modelValue\', !modelValue)" />',
+			},
+			ParameterInputFull: {
+				props: ['value', 'isReadOnly', 'path'],
+				emits: ['update'],
+				template: `
+					<input
+						:data-test-id="$attrs['data-test-id']"
+						:value="value"
+						:disabled="isReadOnly"
+						@input="$emit('update', { name: path, value: $event.target.value })"
+					/>
+				`,
 			},
 		},
 	},
@@ -172,6 +185,194 @@ describe('WorkflowSettingsVue', () => {
 		await flushPromises();
 
 		expect(getByTestId('workflow-caller-policy')).toBeVisible();
+	});
+
+	describe('Custom telemetry tags', () => {
+		beforeEach(() => {
+			settingsStore.settings.activeModules = ['dynamic-credentials', 'otel'];
+			settingsStore.moduleSettings = { otel: { enabled: true } };
+		});
+
+		const getCustomTelemetryTagsElement = (getByTestId: (id: string) => HTMLElement) =>
+			getByTestId('workflow-settings-custom-telemetry-tags');
+
+		const getCustomTelemetryTagsSection = (getByTestId: (id: string) => HTMLElement) =>
+			within(getCustomTelemetryTagsElement(getByTestId));
+
+		const getAddCustomTelemetryTagButton = (section: ReturnType<typeof within>) =>
+			section.queryByTestId('fixed-collection-add') ??
+			section.queryByTestId('fixed-collection-add-header') ??
+			section.queryByTestId('fixed-collection-add-top-level-button');
+
+		const getCustomTelemetryTagInputs = (section: HTMLElement) =>
+			Array.from(section.querySelectorAll('input'));
+
+		const getDeleteCustomTelemetryTagButtons = (section: ReturnType<typeof within>) => [
+			...section.queryAllByTestId('fixed-collection-delete-inline'),
+			...section.queryAllByTestId('fixed-collection-item-delete-inline'),
+		];
+
+		it('should show custom telemetry tag settings when OTel is enabled', async () => {
+			const { getByTestId } = createComponent({ pinia });
+
+			await flushPromises();
+
+			expect(getByTestId('workflow-settings-custom-telemetry-tags')).toBeVisible();
+			await waitFor(() => {
+				const section = getCustomTelemetryTagsSection(getByTestId);
+				expect(section.getByTestId('fixed-collection-customTelemetryTags')).toBeVisible();
+				expect(getAddCustomTelemetryTagButton(section)).toBeVisible();
+			});
+		});
+
+		it('should hide custom telemetry tag settings when OTel is disabled', async () => {
+			settingsStore.moduleSettings = { otel: { enabled: false } };
+			const { queryByTestId } = createComponent({ pinia });
+
+			await flushPromises();
+
+			expect(queryByTestId('workflow-settings-custom-telemetry-tags')).not.toBeInTheDocument();
+		});
+
+		it('should render existing custom telemetry tags', async () => {
+			workflowDocumentStore.setSettings({
+				customTelemetryTags: {
+					tag: [{ key: 'team', value: 'platform' }],
+				},
+			});
+
+			const { getByTestId } = createComponent({ pinia });
+			await flushPromises();
+			const section = getCustomTelemetryTagsElement(getByTestId);
+
+			await waitFor(() => {
+				const inputs = getCustomTelemetryTagInputs(section);
+				expect(inputs[0]).toHaveValue('team');
+				expect(inputs[1]).toHaveValue('platform');
+			});
+		});
+
+		it('should add and save custom telemetry tag edits', async () => {
+			const { getByTestId, getByRole } = createComponent({ pinia });
+			await flushPromises();
+			const section = getCustomTelemetryTagsElement(getByTestId);
+			const sectionQueries = within(section);
+			const addButton = getAddCustomTelemetryTagButton(sectionQueries);
+
+			expect(addButton).not.toBeNull();
+			await userEvent.click(addButton);
+			await flushPromises();
+			await waitFor(() => {
+				expect(getCustomTelemetryTagInputs(section)).toHaveLength(2);
+			});
+			const inputs = getCustomTelemetryTagInputs(section);
+			await userEvent.type(inputs[0], 'env');
+			await fireEvent.update(inputs[1], 'production');
+			await userEvent.click(getByRole('button', { name: 'Save' }));
+
+			expect(workflowsStore.updateWorkflow).toHaveBeenCalledWith(
+				expect.any(String),
+				expect.objectContaining({
+					settings: expect.objectContaining({
+						customTelemetryTags: {
+							tag: [{ key: 'env', value: 'production' }],
+						},
+					}),
+				}),
+			);
+		});
+
+		it('should preserve custom telemetry tag expression values', async () => {
+			const { getByTestId, getByRole } = createComponent({ pinia });
+			await flushPromises();
+			const section = getCustomTelemetryTagsElement(getByTestId);
+			const sectionQueries = within(section);
+			const addButton = getAddCustomTelemetryTagButton(sectionQueries);
+
+			expect(addButton).not.toBeNull();
+			await userEvent.click(addButton);
+			await flushPromises();
+			await waitFor(() => {
+				expect(getCustomTelemetryTagInputs(section)).toHaveLength(2);
+			});
+			const inputs = getCustomTelemetryTagInputs(section);
+			await userEvent.type(inputs[0], 'workflowName');
+			await fireEvent.update(inputs[1], '={{ $workflow.name }}');
+			await userEvent.click(getByRole('button', { name: 'Save' }));
+
+			expect(workflowsStore.updateWorkflow).toHaveBeenCalledWith(
+				expect.any(String),
+				expect.objectContaining({
+					settings: expect.objectContaining({
+						customTelemetryTags: {
+							tag: [{ key: 'workflowName', value: '={{ $workflow.name }}' }],
+						},
+					}),
+				}),
+			);
+		});
+
+		it('should delete custom telemetry tag rows', async () => {
+			workflowDocumentStore.setSettings({
+				customTelemetryTags: {
+					tag: [
+						{ key: 'team', value: 'platform' },
+						{ key: 'env', value: 'production' },
+					],
+				},
+			});
+
+			const { getByTestId, getByRole } = createComponent({ pinia });
+			await flushPromises();
+			const section = getCustomTelemetryTagsSection(getByTestId);
+
+			await waitFor(() => {
+				expect(getDeleteCustomTelemetryTagButtons(section)).toHaveLength(2);
+			});
+
+			await userEvent.click(getDeleteCustomTelemetryTagButtons(section)[0]);
+			await userEvent.click(getByRole('button', { name: 'Save' }));
+
+			expect(workflowsStore.updateWorkflow).toHaveBeenCalledWith(
+				expect.any(String),
+				expect.objectContaining({
+					settings: expect.objectContaining({
+						customTelemetryTags: {
+							tag: [{ key: 'env', value: 'production' }],
+						},
+					}),
+				}),
+			);
+		});
+
+		it('should disable custom telemetry tag controls when user cannot update workflow', async () => {
+			workflowDocumentStore.setSettings({
+				customTelemetryTags: {
+					tag: [{ key: 'team', value: 'platform' }],
+				},
+			});
+			const readOnlyWorkflow = createTestWorkflow({
+				id: '1',
+				name: 'Test Workflow',
+				active: true,
+				scopes: ['workflow:read'],
+			});
+			workflowsListStore.workflowsById = { '1': readOnlyWorkflow };
+			workflowsListStore.getWorkflowById.mockImplementation(() => readOnlyWorkflow);
+
+			const { getByTestId } = createComponent({ pinia });
+			await flushPromises();
+			const section = getCustomTelemetryTagsElement(getByTestId);
+			const sectionQueries = within(section);
+
+			await waitFor(() => {
+				const inputs = getCustomTelemetryTagInputs(section);
+				expect(inputs[0]).toBeDisabled();
+				expect(inputs[1]).toBeDisabled();
+			});
+			expect(getAddCustomTelemetryTagButton(sectionQueries)).not.toBeInTheDocument();
+			expect(getDeleteCustomTelemetryTagButtons(sectionQueries)).toHaveLength(0);
+		});
 	});
 
 	it('should render list of workflows field when policy is set to workflowsFromAList', async () => {

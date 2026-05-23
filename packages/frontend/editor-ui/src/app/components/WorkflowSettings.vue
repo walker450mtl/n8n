@@ -3,7 +3,12 @@ import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick, h } from 'v
 import { useRoute } from 'vue-router';
 import { useToast } from '@/app/composables/useToast';
 import { usePostHog } from '@/app/stores/posthog.store';
-import type { ITimeoutHMS, IWorkflowSettings, IWorkflowShortResponse } from '@/Interface';
+import type {
+	ITimeoutHMS,
+	IUpdateInformation,
+	IWorkflowSettings,
+	IWorkflowShortResponse,
+} from '@/Interface';
 import type { WorkflowDataUpdate } from '@n8n/rest-api-client/api/workflows';
 import Modal from '@/app/components/Modal.vue';
 import {
@@ -27,7 +32,13 @@ import {
 	N8nText,
 	N8nTooltip,
 } from '@n8n/design-system';
-import type { WorkflowSettings, WorkflowSettingsBinaryMode } from 'n8n-workflow';
+import type {
+	ICustomTelemetryTags,
+	INodeParameters,
+	INodeProperties,
+	WorkflowSettings,
+	WorkflowSettingsBinaryMode,
+} from 'n8n-workflow';
 import { BINARY_MODE_COMBINED, BINARY_MODE_SEPARATE } from 'n8n-workflow';
 import { useSettingsStore } from '@/app/stores/settings.store';
 import { useRootStore } from '@n8n/stores/useRootStore';
@@ -54,6 +65,8 @@ import { useDynamicCredentials } from '@/features/resolvers/composables/useDynam
 import { useRedactionEnforcementFeatureFlag } from '@/features/redaction-enforcement/composables/useRedactionEnforcementFeatureFlag';
 import * as securitySettingsApi from '@n8n/rest-api-client/api/security-settings';
 import { hasPermission } from '@/app/utils/rbac/permissions';
+import ParameterInputList from '@/features/ndv/parameters/components/ParameterInputList.vue';
+import { setValue } from '@/features/ndv/shared/ndv.utils';
 
 import { ElCol, ElRow, ElSwitch } from 'element-plus';
 
@@ -232,6 +245,92 @@ function goToDataRedactionUpgrade() {
 const workflowHasDynamicCredentials = computed(
 	() => isCredentialResolverEnabled.value && !!workflowSettings.value.credentialResolverId,
 );
+
+const isWorkflowSettingsReadOnly = computed(
+	() => readOnlyEnv.value || !workflowPermissions.value.update,
+);
+
+const customTelemetryTagsParameters = computed<INodeProperties[]>(() => [
+	{
+		displayName: i18n.baseText('workflowSettings.customTelemetryTags.displayName'),
+		name: 'customTelemetryTags',
+		type: 'fixedCollection',
+		typeOptions: {
+			multipleValues: true,
+			fixedCollection: {
+				layout: 'inline',
+			},
+		},
+		placeholder: i18n.baseText('workflowSettings.customTelemetryTags.placeholder'),
+		default: {},
+		description: i18n.baseText('workflowSettings.customTelemetryTags.description'),
+		isNodeSetting: true,
+		options: [
+			{
+				name: 'tag',
+				displayName: i18n.baseText('workflowSettings.customTelemetryTags.tag.displayName'),
+				values: [
+					{
+						displayName: i18n.baseText('workflowSettings.customTelemetryTags.tag.key.displayName'),
+						name: 'key',
+						type: 'string',
+						default: '',
+						noDataExpression: true,
+						isNodeSetting: true,
+					},
+					{
+						displayName: i18n.baseText(
+							'workflowSettings.customTelemetryTags.tag.value.displayName',
+						),
+						name: 'value',
+						type: 'string',
+						default: '',
+						isNodeSetting: true,
+					},
+				],
+			},
+		],
+	},
+]);
+
+const customTelemetryTagsNodeValues = computed<INodeParameters>(() => ({
+	customTelemetryTags: workflowSettings.value.customTelemetryTags ?? {},
+}));
+
+const isCustomTelemetryTags = (value: unknown): value is ICustomTelemetryTags => {
+	if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+	if (!('tag' in value)) return true;
+
+	const { tag } = value;
+
+	return (
+		tag === undefined ||
+		(Array.isArray(tag) &&
+			tag.every(
+				(item) =>
+					typeof item === 'object' &&
+					item !== null &&
+					'key' in item &&
+					'value' in item &&
+					typeof item.key === 'string' &&
+					typeof item.value === 'string',
+			))
+	);
+};
+
+const updateCustomTelemetryTags = (parameterData: IUpdateInformation) => {
+	const nodeValues = ref<INodeParameters>({
+		customTelemetryTags: workflowSettings.value.customTelemetryTags ?? {},
+	});
+	const value = parameterData.value === undefined ? null : parameterData.value;
+
+	setValue(nodeValues, parameterData.name, value);
+
+	const updatedTags = nodeValues.value.customTelemetryTags;
+	workflowSettings.value.customTelemetryTags = isCustomTelemetryTags(updatedTags)
+		? updatedTags
+		: {};
+};
 
 /**
  * Maps the two independent redaction toggles to/from the single `redactionPolicy` field.
@@ -1605,6 +1704,32 @@ onBeforeUnmount(() => {
 						</div>
 					</ElCol>
 				</ElRow>
+				<ElRow
+					v-if="settingsStore.isOtelEnabled"
+					:class="$style['custom-telemetry-tags']"
+					data-test-id="workflow-settings-custom-telemetry-tags"
+				>
+					<ElCol :span="10" :class="$style['setting-name']">
+						<label>
+							{{ i18n.baseText('workflowSettings.customTelemetryTags.displayName') }}
+							<N8nTooltip placement="top">
+								<template #content>
+									{{ i18n.baseText('workflowSettings.customTelemetryTags.description') }}
+								</template>
+								<N8nIcon icon="circle-help" />
+							</N8nTooltip>
+						</label>
+					</ElCol>
+					<ElCol :span="14" :class="$style['custom-telemetry-tags-control']">
+						<ParameterInputList
+							hide-delete
+							:parameters="customTelemetryTagsParameters"
+							:node-values="customTelemetryTagsNodeValues"
+							:is-read-only="isWorkflowSettingsReadOnly"
+							@value-changed="updateCustomTelemetryTags"
+						/>
+					</ElCol>
+				</ElRow>
 			</div>
 		</template>
 		<template #footer>
@@ -1713,6 +1838,29 @@ onBeforeUnmount(() => {
 
 .time-saved-dropdown {
 	margin-bottom: var(--spacing--sm);
+}
+
+.custom-telemetry-tags {
+	margin-top: var(--spacing--xs);
+	align-items: flex-start;
+}
+
+.custom-telemetry-tags-control {
+	:global(.multi-parameter) {
+		margin: 0;
+	}
+
+	:global(.multi-parameter > [data-test-id='input-label']) {
+		display: none;
+	}
+
+	:global([data-test-id='section-header-title']) {
+		display: none;
+	}
+
+	:global([data-test-id='fixed-collection-customTelemetryTags']) {
+		min-width: 0;
+	}
 }
 
 .time-saved-tabs {

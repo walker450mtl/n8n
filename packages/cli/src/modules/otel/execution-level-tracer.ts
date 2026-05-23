@@ -20,12 +20,16 @@ function isError(status: ExecutionStatus): boolean {
 	return status === 'error' || status === 'crashed';
 }
 
-type TrackedSpan = { span: Span };
+type TrackedWorkflowSpan = {
+	span: Span;
+};
+
+type TrackedNodeSpan = { span: Span };
 
 @Service()
 export class ExecutionLevelTracer {
-	private readonly activeWorkflowSpans = new Map<string, TrackedSpan>();
-	private readonly activeNodeSpansByExecutionId = new Map<string, Map<string, TrackedSpan>>();
+	private readonly activeWorkflowSpans = new Map<string, TrackedWorkflowSpan>();
+	private readonly activeNodeSpansByExecutionId = new Map<string, Map<string, TrackedNodeSpan>>();
 	private readonly tracer = trace.getTracer(TRACER_NAME);
 
 	constructor(
@@ -37,6 +41,10 @@ export class ExecutionLevelTracer {
 		try {
 			const parentCtx = this.parseTraceParentHeaders(params.tracingContext);
 			const links = this.buildContinuationLinks(params.linkTo);
+			const customAttributes = buildCustomAttributes(
+				ATTR.WORKFLOW_CUSTOM_PREFIX,
+				params.customAttributes,
+			);
 			const span = this.tracer.startSpan(
 				'workflow.execute',
 				{
@@ -47,13 +55,16 @@ export class ExecutionLevelTracer {
 						[ATTR.WORKFLOW_NODE_COUNT]: params.workflow.nodeCount,
 						[ATTR.EXECUTION_ID]: params.executionId,
 						...(params.project?.id && { [ATTR.PROJECT_ID]: params.project.id }),
+						...customAttributes,
 					},
 					links,
 				},
 				parentCtx,
 			);
 
-			this.activeWorkflowSpans.set(params.executionId, { span });
+			this.activeWorkflowSpans.set(params.executionId, {
+				span,
+			});
 			return toTracingParentContext(span);
 		} catch (error) {
 			this.logger.warn('Failed to start workflow span', {
@@ -102,8 +113,11 @@ export class ExecutionLevelTracer {
 
 	startNode(params: StartNodeParams): void {
 		try {
-			//	We should always have the node running in a workflow so parentCtx shuold never be null
-			const parentCtx = this.findWorkflowSpanContext(params.executionId);
+			//	We should always have the node running in a workflow so parentCtx should never be null
+			const trackedWorkflowSpan = this.activeWorkflowSpans.get(params.executionId);
+			const parentCtx = trackedWorkflowSpan
+				? trace.setSpan(context.active(), trackedWorkflowSpan.span)
+				: undefined;
 
 			if (!parentCtx) {
 				this.logger.warn(
@@ -216,11 +230,6 @@ export class ExecutionLevelTracer {
 		];
 	}
 
-	private findWorkflowSpanContext(executionId: string) {
-		const tracked = this.activeWorkflowSpans.get(executionId);
-		return tracked ? trace.setSpan(context.active(), tracked.span) : undefined;
-	}
-
 	private findMostSpecificSpan(executionId: string, nodeName?: string): Span | undefined {
 		return (
 			(nodeName
@@ -241,16 +250,23 @@ export class ExecutionLevelTracer {
 	}
 }
 
-function buildNodeEndAttributes(params: EndNodeParams): Record<string, string | number> {
-	const attrs: Record<string, string | number> = {
+function buildNodeEndAttributes(params: EndNodeParams): Record<string, string | number | boolean> {
+	return {
 		[ATTR.NODE_ITEMS_INPUT]: params.inputItemCount,
 		[ATTR.NODE_ITEMS_OUTPUT]: params.outputItemCount,
+		...buildCustomAttributes(ATTR.NODE_CUSTOM_PREFIX, params.customAttributes),
 	};
+}
 
-	if (params.customAttributes) {
-		for (const [key, value] of Object.entries(params.customAttributes)) {
-			attrs[`${ATTR.NODE_CUSTOM_PREFIX}${key}`] = value;
-		}
+function buildCustomAttributes(
+	prefix: string,
+	customAttributes?: Record<string, string | number | boolean>,
+): Record<string, string | number | boolean> {
+	if (!customAttributes) return {};
+
+	const attrs: Record<string, string | number | boolean> = {};
+	for (const [key, value] of Object.entries(customAttributes)) {
+		attrs[`${prefix}${key}`] = value;
 	}
 
 	return attrs;
